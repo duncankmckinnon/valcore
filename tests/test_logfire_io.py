@@ -619,3 +619,24 @@ async def test_list_and_fetch_exit_the_client_on_success_and_failure(
     assert recorder.entered is True
     assert recorder.exited is True
     assert recorder.exited_with_exc is True
+
+
+@pytest.mark.anyio
+async def test_logfire_io_uses_project_keys_and_redacts_errors(
+    recorder: _Recorder,
+) -> None:
+    from valcore.config import create_project, set_logfire_read_key
+    from valcore.logfire_io import list_hosted_datasets
+
+    create_project("Beta")
+    set_logfire_read_key("pylf_ak_beta_secret_key", project="beta")
+    recorder.summaries = [{"id": uuid.uuid4(), "name": "beta-set"}]
+    items = await list_hosted_datasets(project="beta")
+    assert [i["name"] for i in items] == ["beta-set"]
+    assert recorder.list_calls[0]["api_key"] == "pylf_ak_beta_secret_key"
+
+    recorder.error = RuntimeError("error with pylf_ak_beta_secret_key")
+    with pytest.raises(ContractError) as excinfo:
+        await list_hosted_datasets(project="beta")
+    assert "pylf_ak_beta_secret_key" not in str(excinfo.value)
+    assert "[REDACTED]" in str(excinfo.value)

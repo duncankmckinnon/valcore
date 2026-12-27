@@ -3,19 +3,31 @@ import { cleanup, render, screen, waitFor, within } from "@testing-library/react
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import SettingsPage from "./SettingsPage";
-import { setup } from "../api/client";
-import type { SetupKey, SetupKeyName, SetupStatus } from "../api/types";
+import { setup, projects as projectsApi } from "../api/client";
+import { ProjectProvider } from "../components/ProjectContext";
+import type { ProjectSummary, SetupKey, SetupKeyName, SetupStatus } from "../api/types";
 
 vi.mock("../api/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api/client")>();
   return {
     ...actual,
     setup: { ...actual.setup, get: vi.fn(), save: vi.fn() },
+    projects: {
+      list: vi.fn(),
+      get: vi.fn(),
+      create: vi.fn(),
+      update: vi.fn(),
+      activate: vi.fn(),
+      remove: vi.fn(),
+    },
   };
 });
 
 const setupGet = vi.mocked(setup.get);
 const setupSave = vi.mocked(setup.save);
+const projectsList = vi.mocked(projectsApi.list);
+const projectsCreate = vi.mocked(projectsApi.create);
+const projectsRemove = vi.mocked(projectsApi.remove);
 
 const NAMES: SetupKeyName[] = [
   "gateway_api_key",
@@ -47,6 +59,12 @@ function makeKey(name: SetupKeyName, overrides: Partial<SetupKey> = {}): SetupKe
 
 function makeStatus(overrides: Partial<Record<SetupKeyName, Partial<SetupKey>>> = {}): SetupStatus {
   return {
+    project: "default",
+    project_name: "Default",
+    secret_backend: "file",
+    keyring_available: true,
+    project_gateway_override: false,
+    project_gateway_env_ref: null,
     keys: NAMES.map((name) => makeKey(name, overrides[name])),
     default_model: "gateway/anthropic:claude-sonnet-5",
     local_cli_default: null,
@@ -62,10 +80,30 @@ function makeStatus(overrides: Partial<Record<SetupKeyName, Partial<SetupKey>>> 
   };
 }
 
+function makeProjectSummary(slug: string, name: string, active: boolean): ProjectSummary {
+  return {
+    slug,
+    name,
+    description: "",
+    active,
+    db_path: `/tmp/${slug}.db`,
+    gateway_override: false,
+    logfire_token_set: false,
+    logfire_read_key_set: false,
+    logfire_write_key_set: false,
+    logfire_explore_url: null,
+    logfire_frontend_trace_url: null,
+    logfire_frontend_token_set: false,
+    logfire_session_replay: false,
+  };
+}
+
 function renderPage() {
   return render(
     <MemoryRouter>
-      <SettingsPage />
+      <ProjectProvider>
+        <SettingsPage />
+      </ProjectProvider>
     </MemoryRouter>,
   );
 }
@@ -73,6 +111,15 @@ function renderPage() {
 beforeEach(() => {
   setupGet.mockResolvedValue(makeStatus());
   setupSave.mockResolvedValue(makeStatus());
+  projectsList.mockResolvedValue({
+    active_project: "default",
+    projects: [
+      makeProjectSummary("default", "Default", true),
+      makeProjectSummary("staging", "Staging", false),
+    ],
+  });
+  projectsCreate.mockResolvedValue(makeProjectSummary("prod", "Prod", true));
+  projectsRemove.mockResolvedValue({ status: "deleted", active_project: "default" });
 });
 
 afterEach(() => {
@@ -272,5 +319,53 @@ describe("SettingsPage", () => {
       logfire_frontend_token: "lf-frontend-public",
       logfire_session_replay: true,
     });
+  });
+
+  it("saves project gateway override, env_ref badges, and secret backend toggle", async () => {
+    const user = userEvent.setup();
+    setupGet.mockResolvedValue({
+      ...makeStatus({
+        gateway_api_key: { set: true, env_ref: "env:GLOBAL_GW" },
+      }),
+      project: "staging",
+      project_name: "Staging",
+      secret_backend: "file",
+      keyring_available: true,
+    });
+    renderPage();
+
+    expect(await screen.findByText("env:GLOBAL_GW")).toBeInTheDocument();
+    await user.type(screen.getByLabelText("Project Gateway key override (Staging)"), "sk-proj-ovr");
+    await user.click(screen.getByLabelText(/OS Keychain/i));
+    await user.click(screen.getByRole("button", { name: "Save keys" }));
+
+    await waitFor(() => expect(setupSave).toHaveBeenCalledOnce());
+    expect(setupSave).toHaveBeenCalledWith({
+      project_gateway_api_key: "sk-proj-ovr",
+      secret_backend: "keyring",
+    });
+  });
+
+  it("creates and deletes projects from Settings", async () => {
+    const user = userEvent.setup();
+    renderPage();
+
+    await screen.findByText("Projects");
+    await user.click(screen.getByRole("button", { name: "New project" }));
+    await user.type(screen.getByLabelText("New project name"), "Prod");
+    await user.click(screen.getByRole("button", { name: "Create" }));
+
+    await waitFor(() =>
+      expect(projectsCreate).toHaveBeenCalledWith({
+        name: "Prod",
+        description: "",
+        activate: true,
+      }),
+    );
+
+    const deleteButtons = screen.getAllByRole("button", { name: "Delete" });
+    await user.click(deleteButtons[0]);
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(projectsRemove).toHaveBeenCalledWith("staging"));
   });
 });

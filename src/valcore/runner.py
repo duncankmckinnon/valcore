@@ -16,7 +16,7 @@ from pydantic import BaseModel
 from pydantic_ai import Agent as PydanticAgent
 from sqlmodel import select
 
-from valcore import tracing
+from valcore import secrets, tracing
 from valcore.errors import ContractError
 from valcore.factory import (
     build_agent,
@@ -184,14 +184,15 @@ async def execute_run(
         else:
             rows = all_rows
     except Exception as exc:  # noqa: BLE001 — any setup failure becomes a FAILED run
+        safe_error = secrets.redact_secrets(str(exc))
         failed = await asyncio.to_thread(
             store.update_run_status,
             run_id,
             RunStatus.FAILED,
-            error=str(exc),
+            error=safe_error,
             finished_at=datetime.now(UTC),
         )
-        await emit("error", {"error": str(exc)})
+        await emit("error", {"error": safe_error})
         return failed
 
     # A VALIDATION run scores only rows with valid ground truth from the matched label
@@ -386,7 +387,7 @@ async def _score_row(
                 run_id,
                 row_id=row.id,
                 output=None,
-                error=str(exc),
+                error=secrets.redact_secrets(str(exc)),
                 latency_ms=latency_ms,
             )
             return _Outcome(row.id, False, None)

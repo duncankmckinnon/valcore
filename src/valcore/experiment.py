@@ -31,6 +31,7 @@ from pydantic_evals.evaluators import Evaluator, EvaluatorContext
 from pydantic_evals.evaluators.common import EqualsExpected
 from pydantic_evals.reporting import ReportCase, ReportCaseFailure
 
+from valcore import secrets
 from valcore.errors import ContractError
 from valcore.factory import build_agent, extract_score, render_prompt
 from valcore.invocation import invocation_contexts
@@ -148,7 +149,7 @@ class PersistResults(CaseLifecycle):
 
         if result is None or isinstance(result, ReportCaseFailure):
             error = (
-                result.error_message
+                secrets.redact_secrets(result.error_message)
                 if isinstance(result, ReportCaseFailure)
                 else "Case was interrupted before it could complete."
             )
@@ -224,14 +225,15 @@ async def execute_experiment(
         sourced_row_count = len(rows)
         agent = build_agent(version)
     except Exception as exc:  # noqa: BLE001 — any setup failure becomes a FAILED run
+        safe_error = secrets.redact_secrets(str(exc))
         failed = await asyncio.to_thread(
             store.update_run_status,
             run_id,
             RunStatus.FAILED,
-            error=str(exc),
+            error=safe_error,
             finished_at=datetime.now(UTC),
         )
-        await emit("error", {"error": str(exc)})
+        await emit("error", {"error": safe_error})
         return failed
 
     # A VALIDATION experiment scores only rows with valid ground truth, matching
@@ -362,14 +364,15 @@ async def execute_experiment(
         # already records without raising), must still leave the run terminal rather
         # than stuck ``RUNNING`` forever. Handled while the span is still open so
         # ``status`` is attached before it closes.
+        safe_error = secrets.redact_secrets(str(exc))
         failed = await asyncio.to_thread(
             store.update_run_status,
             run_id,
             RunStatus.FAILED,
-            error=str(exc),
+            error=safe_error,
             finished_at=datetime.now(UTC),
         )
-        await emit("error", {"error": str(exc)})
+        await emit("error", {"error": safe_error})
         return failed
 
     await emit("finished", {"status": status.value, "metrics": metrics})

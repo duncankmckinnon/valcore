@@ -26,6 +26,8 @@ from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RequestUsage
 
+from valcore.secrets import redact_secrets, sanitized_subprocess_env
+
 
 class CliAdapter(Protocol):
     """Builds a non-interactive subprocess invocation for one locally installed agent CLI,
@@ -198,6 +200,7 @@ class CliBridgeModel(Model):
             proc = await asyncio.create_subprocess_exec(
                 *argv,
                 cwd=run_dir,
+                env=sanitized_subprocess_env(),
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -208,9 +211,11 @@ class CliBridgeModel(Model):
                 # (a bad model name, say) on stdout inside its JSON envelope while stderr
                 # carries only a terse code, so reporting stderr alone loses the diagnostic.
                 raise RuntimeError(
-                    f"{self._adapter.cli_name} exited with code {proc.returncode}: "
-                    f"stdout={stdout.decode(errors='replace')[:2000]!r} "
-                    f"stderr={stderr.decode(errors='replace')[:2000]!r}"
+                    redact_secrets(
+                        f"{self._adapter.cli_name} exited with code {proc.returncode}: "
+                        f"stdout={stdout.decode(errors='replace')[:2000]!r} "
+                        f"stderr={stderr.decode(errors='replace')[:2000]!r}"
+                    )
                 )
 
         text, usage = self._adapter.parse_output(stdout.decode(errors="replace"))

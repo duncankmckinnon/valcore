@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.14'",
@@ -2769,6 +2769,11 @@ dependencies = [
     { name = "uvicorn", extra = ["standard"] },
 ]
 
+[package.optional-dependencies]
+keyring = [
+    { name = "keyring" },
+]
+
 [package.dev-dependencies]
 dev = [
     { name = "anyio" },
@@ -2784,6 +2789,7 @@ dev = [
 requires-dist = [
     { name = "click" },
     { name = "fastapi" },
+    { name = "keyring", marker = "extra == 'keyring'", specifier = ">=25" },
     { name = "logfire", extras = ["fastapi", "system-metrics"], specifier = ">=4.39,<5" },
     { name = "pydantic-ai", specifier = ">=2.19,<3" },
     { name = "pydantic-ai-harness", extras = ["code-mode"], specifier = ">=0.12,<1" },
@@ -2792,6 +2798,7 @@ requires-dist = [
     { name = "sqlmodel" },
     { name = "uvicorn", extras = ["standard"] },
 ]
+provides-extras = ["keyring"]
 
 [package.metadata.requires-dev]
 dev = [

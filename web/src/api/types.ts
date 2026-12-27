@@ -614,6 +614,46 @@ export interface RowsGenerate {
   label_guidance?: string;
 }
 
+export type SecretBackend = "file" | "keyring";
+
+export interface ProjectSummary {
+  slug: string;
+  name: string;
+  description: string;
+  active: boolean;
+  db_path: string;
+  gateway_override: boolean;
+  logfire_token_set: boolean;
+  logfire_read_key_set: boolean;
+  logfire_write_key_set: boolean;
+  logfire_explore_url: string | null;
+  logfire_frontend_trace_url: string | null;
+  logfire_frontend_token_set: boolean;
+  logfire_session_replay: boolean;
+}
+
+export interface ProjectsList {
+  active_project: string;
+  projects: ProjectSummary[];
+}
+
+export interface ProjectCreate {
+  name: string;
+  slug?: string;
+  description?: string;
+  activate?: boolean;
+}
+
+export interface ProjectUpdate {
+  name?: string;
+  description?: string;
+}
+
+export interface ProjectDeleteResult {
+  status: string;
+  active_project: string;
+}
+
 export type SetupKeyName =
   | "gateway_api_key"
   | "logfire_token"
@@ -633,15 +673,25 @@ export interface SetupKey {
   purpose: string;
   explanation: string;
   from_env: boolean;
+  env_ref?: string | null;
+  inherited?: boolean;
 }
 
 export type ClearName =
   | SetupKeyName
+  | "project_gateway_api_key"
+  | "logfire_explore_url"
   | "logfire_frontend_trace_url"
   | "logfire_frontend_token"
   | "local_cli_default";
 
 export interface SetupStatus {
+  project?: string;
+  project_name?: string;
+  secret_backend?: SecretBackend;
+  keyring_available?: boolean;
+  project_gateway_override?: boolean;
+  project_gateway_env_ref?: string | null;
   keys: SetupKey[];
   default_model: string;
   local_cli_default: string | null;
@@ -668,14 +718,18 @@ export interface FrontendTelemetryConfig {
 }
 
 export interface SetupKeysIn {
+  project?: string;
   gateway_api_key?: string;
+  project_gateway_api_key?: string;
   logfire_token?: string;
   logfire_read_key?: string;
   logfire_write_key?: string;
+  logfire_explore_url?: string;
   logfire_frontend_trace_url?: string;
   logfire_frontend_token?: string;
   logfire_session_replay?: boolean;
   local_cli_default?: string | null;
+  secret_backend?: SecretBackend;
   clear?: ClearName[];
 }
 

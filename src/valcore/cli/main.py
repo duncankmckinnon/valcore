@@ -9,6 +9,7 @@ unexpected exceptions traceback normally so bugs stay reportable.
 
 import asyncio
 import difflib
+import os
 import re
 import sys
 import threading
@@ -27,7 +28,7 @@ import click
 import yaml
 
 from valcore import config as config_module
-from valcore import experiment, logfire_io, logfire_pull, tracing
+from valcore import experiment, logfire_io, logfire_pull, secrets, tracing
 from valcore.agent_generator import output_schema as derive_output_schema
 from valcore.agent_prompt_sync import KEYS, AgentPromptSync, SyncStatus
 from valcore.agent_spec import (
@@ -76,7 +77,7 @@ from valcore.models import (
     validate_agent_version,
     validate_version,
 )
-from valcore.paths import config_path
+from valcore.paths import config_path, project_db_path
 from valcore.pipeline import create_pipeline, prepare_evaluators
 from valcore.runner import RunEvent, execute_run
 from valcore.settings import (
@@ -120,7 +121,12 @@ class _ValcoreGroup(click.Group):
 
 def _store(ctx: click.Context) -> Store:
     """Open (creating tables if needed) the store at the resolved db path."""
-    engine = create_engine(ctx.obj["db_path"])
+    db_path = Path(ctx.obj["db_path"])
+    if not db_path.parent.exists():
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            db_path.parent.chmod(0o700)
+    engine = create_engine(db_path)
     init_db(engine)
     # A one-shot process would drop this on exit, but a host that invokes many commands
     # in-process (the test suite, an embedding caller) would otherwise hold one live
@@ -138,20 +144,40 @@ def _store(ctx: click.Context) -> Store:
     default=None,
     help="Override the SQLite database path.",
 )
+@click.option(
+    "-p",
+    "--project",
+    "project",
+    envvar="VALCORE_PROJECT",
+    default=None,
+    help="Select the active workspace project for this command.",
+)
 @click.pass_context
-def cli(ctx: click.Context, db: Path | None) -> None:
+def cli(ctx: click.Context, db: Path | None, project: str | None) -> None:
     """Develop, run, and export agentic evaluations from the command line."""
-    apply_gateway_key(load_config())
-    tracing.configure_tracing(load_config())
+    cfg = load_config()
+    project_slug = config_module.effective_project_slug(cfg, project)
+    if project is not None:
+        apply_gateway_key(cfg, project=project_slug)
+        tracing.configure_tracing(cfg, project=project_slug)
+    else:
+        apply_gateway_key(cfg)
+        tracing.configure_tracing(cfg)
 
-    db_path = db if db is not None else get_settings().db_path
+    if db is not None:
+        db_path = db
+    elif os.environ.get("VALCORE_DB_PATH") or cfg.db_path is not None:
+        db_path = get_settings().db_path
+    else:
+        db_path = project_db_path(project_slug, create=False)
+
     if _LOCAL_DB.exists() and not Path(db_path).exists():
         click.echo(
             f"note: {_LOCAL_DB} exists in this directory but is not the active database; "
             f"pass --db {_LOCAL_DB} to use it.",
             err=True,
         )
-    ctx.obj = {"db_path": db_path}
+    ctx.obj = {"db_path": db_path, "project": project_slug, "project_override": project}
 
 
 # -- version ------------------------------------------------------------------
@@ -179,6 +205,13 @@ def serve(port: int | None, host: str, no_browser: bool) -> None:
 
     from valcore.api.main import create_app
 
+    if host.lower() not in ("127.0.0.1", "localhost", "::1", "[::1]"):
+        click.echo(
+            f"WARNING: Binding valcore to {host!r} exposes an unauthenticated local API "
+            "(including setup and evaluator execution) on the network.",
+            err=True,
+        )
+
     resolved_port = port if port is not None else (load_config().port or 8000)
     url = f"http://{host}:{resolved_port}"
     click.echo(f"Serving valcore at {url}", err=True)
@@ -186,7 +219,7 @@ def serve(port: int | None, host: str, no_browser: bool) -> None:
     if not no_browser:
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
 
-    uvicorn.run(create_app(), host=host, port=resolved_port)
+    uvicorn.run(create_app(bind_host=host), host=host, port=resolved_port)
 
 
 # -- list ---------------------------------------------------------------------
@@ -509,9 +542,9 @@ def agent_group() -> None:
     """Import, export, and manage versioned agents under test."""
 
 
-def _prompt_sync_service(store: Store) -> AgentPromptSync:
+def _prompt_sync_service(store: Store, *, project: str | None = None) -> AgentPromptSync:
     """Build prompt sync with the configured, server-side Logfire key."""
-    adapter = PromptVariableAdapter()
+    adapter = PromptVariableAdapter(project=project)
     return AgentPromptSync(store, adapter, adapter.key_fingerprint)
 
 
@@ -521,7 +554,12 @@ def _sync_inspection(
     """Resolve an agent and inspect its local and remote prompt heads."""
     store = _store(ctx)
     agent = resolve_agent(store, agent_ref)
-    service = main._prompt_sync_service(store)
+    project_override = (ctx.obj or {}).get("project_override")
+    service = (
+        main._prompt_sync_service(store, project=project_override)
+        if project_override is not None
+        else main._prompt_sync_service(store)
+    )
     status = service.inspect(agent.id)
     if status.error and not (allow_rebind_error and status.linked):
         raise ConfigError(status.error)
@@ -1361,7 +1399,7 @@ def run(
         else None
     )
     if not is_local_cli_model(ver.model):
-        config_module.require_gateway_key()
+        config_module.require_gateway_key(project=ctx.obj.get("project_override"))
 
     mapping = _invocation_mapping(input_column, output_column, metadata)
     check_dataset_compatibility(
@@ -1472,7 +1510,7 @@ def experiment_cmd(
     ev = resolve_evaluator(store, evaluator)
     ver = resolve_version(store, ev, version_name)
     if not is_local_cli_model(ver.model):
-        config_module.require_gateway_key()
+        config_module.require_gateway_key(project=ctx.obj.get("project_override"))
     ds = resolve_dataset(store, dataset)
 
     derivation = (
@@ -1501,7 +1539,135 @@ def experiment_cmd(
     _emit_run(store, finished, as_json)
 
 
+# -- project ------------------------------------------------------------------
+
+
+def _project_row(
+    cfg: config_module.FileConfig, slug: str, proj: config_module.ProjectConfig, active_slug: str
+) -> dict[str, Any]:
+    return {
+        "slug": slug,
+        "name": proj.name,
+        "active": slug == active_slug,
+        "db_path": str(project_db_path(slug, create=False)),
+        "gateway_override": config_module.resolve_project_gateway_override(cfg, project=slug)
+        is not None,
+        "logfire_token": config_module.logfire_token_present(cfg, project=slug),
+        "logfire_read_key": config_module.logfire_read_key_present(cfg, project=slug),
+        "logfire_write_key": config_module.logfire_write_key_present(cfg, project=slug),
+        "description": proj.description,
+    }
+
+
+@cli.group(name="project")
+def project_group() -> None:
+    """Create, inspect, switch, and delete isolated workspace projects."""
+
+
+@project_group.command("list")
+@click.option("--json", "as_json", is_flag=True, help="Emit JSON instead of a table.")
+def project_list(as_json: bool) -> None:
+    """List every workspace project and mark the active one."""
+    cfg = load_config()
+    active_slug = config_module.effective_project_slug(cfg)
+    rows = [
+        _project_row(cfg, slug, proj, active_slug)
+        for slug, proj in config_module.list_project_configs(cfg)
+    ]
+    emit(
+        rows,
+        as_json,
+        columns=[
+            "slug",
+            "name",
+            "active",
+            "gateway_override",
+            "logfire_token",
+            "logfire_read_key",
+            "logfire_write_key",
+        ],
+    )
+
+
+@project_group.command("create")
+@click.argument("name")
+@click.option("--slug", default=None, help="Explicit slug (default: derived from name).")
+@click.option("--description", default="", help="Optional project description.")
+@click.option("--use", "activate", is_flag=True, help="Switch the active project to the new one.")
+def project_create(name: str, slug: str | None, description: str, activate: bool) -> None:
+    """Create a new workspace project."""
+    created_slug, proj = config_module.create_project(
+        name, slug=slug, description=description, activate=activate
+    )
+    click.echo(
+        f"Created project {created_slug} ({proj.name})" + (" [active]" if activate else ""),
+        err=True,
+    )
+
+
+@project_group.command("use")
+@click.argument("slug")
+def project_use(slug: str) -> None:
+    """Set SLUG as the active workspace project."""
+    config_module.set_active_project(slug)
+    click.echo(f"Active project is now {slug}", err=True)
+
+
+@project_group.command("show")
+@click.argument("slug", required=False)
+@click.option("--json", "as_json", is_flag=True, help="Emit JSON instead of a table.")
+@click.pass_context
+def project_show(ctx: click.Context, slug: str | None, as_json: bool) -> None:
+    """Show metadata and credential status for a project (default: active)."""
+    cfg = load_config()
+    target_slug, proj = config_module.get_project_config(cfg, slug or ctx.obj["project"])
+    active_slug = config_module.effective_project_slug(cfg)
+    emit(_project_row(cfg, target_slug, proj, active_slug), as_json)
+
+
+@project_group.command("update")
+@click.argument("slug")
+@click.option("--name", default=None, help="New display name.")
+@click.option("--description", default=None, help="New description.")
+def project_update(slug: str, name: str | None, description: str | None) -> None:
+    """Update a project's name or description."""
+    updated_slug, proj = config_module.update_project(slug, name=name, description=description)
+    click.echo(f"Updated project {updated_slug} ({proj.name})", err=True)
+
+
+@project_group.command("delete")
+@click.argument("slug")
+@click.option("--yes", is_flag=True, help="Delete without confirmation.")
+def project_delete(slug: str, yes: bool) -> None:
+    """Delete a non-default project, its credentials, and its workspace database."""
+    if not yes:
+        click.confirm(f"Delete project {slug!r} and its local workspace database?", abort=True)
+    config_module.delete_project(slug)
+    click.echo(f"Deleted project {slug}", err=True)
+
+
 # -- config -------------------------------------------------------------------
+
+
+def _warn_positional_secret(value: str) -> None:
+    if not secrets.is_env_ref(value):
+        click.echo(
+            "note: passing secrets as CLI arguments exposes them in shell history and process "
+            "listings; prefer omitting the argument (hidden prompt), --stdin, or 'env:VAR'.",
+            err=True,
+        )
+
+
+def _resolve_secret_cli_input(value: str | None, use_stdin: bool, prompt_label: str) -> str:
+    if use_stdin:
+        if value is not None:
+            raise click.UsageError("Cannot pass both a positional secret value and --stdin.")
+        raw = sys.stdin.read()
+        return secrets.validate_secret_input(prompt_label, raw)
+    if value is None:
+        return click.prompt(prompt_label, hide_input=True)
+    _warn_positional_secret(value)
+    return value
 
 
 @cli.group()
@@ -1511,12 +1677,14 @@ def config() -> None:
 
 @config.command("set-key")
 @click.argument("key", required=False)
-def config_set_key(key: str | None) -> None:
-    """Store the gateway API key in the config file."""
-    if key is None:
-        key = click.prompt("Gateway API key", hide_input=True)
-    set_key(key)
-    click.echo(f"Saved gateway API key to {config_path()}", err=True)
+@click.option("--stdin", "use_stdin", is_flag=True, help="Read the key from stdin.")
+@click.option("--project", default=None, help="Set as a per-project override instead of global.")
+def config_set_key(key: str | None, use_stdin: bool, project: str | None) -> None:
+    """Store the gateway API key (global default or per-project override)."""
+    resolved = _resolve_secret_cli_input(key, use_stdin, "Gateway API key")
+    set_key(resolved, project=project)
+    target = f"project {project}" if project else "global config"
+    click.echo(f"Saved gateway API key for {target} in {config_path()}", err=True)
 
 
 def _parse_local_cli_default(value: str) -> str:
@@ -1578,6 +1746,26 @@ class _ConfigField:
     settable: bool = True
 
 
+def _parse_secret_backend(value: str) -> str:
+    if value not in ("file", "keyring"):
+        raise ConfigError(f"secret_backend must be 'file' or 'keyring', not {value!r}.")
+    return value
+
+
+_PROJECT_SCOPED_FIELDS: frozenset[str] = frozenset(
+    {
+        "logfire_token",
+        "logfire_api_key",
+        "logfire_read_key",
+        "logfire_write_key",
+        "logfire_explore_url",
+        "logfire_frontend_trace_url",
+        "logfire_frontend_token",
+        "logfire_session_replay",
+    }
+)
+
+
 _CONFIG_FIELDS: dict[str, _ConfigField] = {
     "gateway_api_key": _ConfigField(secret=True),
     "model": _ConfigField(parse=_parse_model),
@@ -1585,11 +1773,12 @@ _CONFIG_FIELDS: dict[str, _ConfigField] = {
     "port": _ConfigField(parse=_parse_positive_int("port")),
     "concurrency": _ConfigField(parse=_parse_positive_int("concurrency")),
     "db_path": _ConfigField(parse=Path),
+    "secret_backend": _ConfigField(parse=_parse_secret_backend),
     "logfire_token": _ConfigField(secret=True),
     "logfire_api_key": _ConfigField(secret=True, settable=False),
     "logfire_read_key": _ConfigField(secret=True),
     "logfire_write_key": _ConfigField(secret=True),
-    "logfire_explore_url": _ConfigField(),
+    "logfire_explore_url": _ConfigField(parse=config_module.validate_logfire_explore_url),
     "logfire_frontend_trace_url": _ConfigField(
         parse=config_module.validate_logfire_frontend_trace_url
     ),
@@ -1614,51 +1803,143 @@ def _config_field(key: str, *, for_set: bool) -> _ConfigField:
 
 @config.command("set")
 @click.argument("key")
-@click.argument("value")
-def config_set(key: str, value: str) -> None:
-    """Set any config.toml KEY to VALUE, leaving every other key untouched."""
+@click.argument("value", required=False)
+@click.option("--stdin", "use_stdin", is_flag=True, help="Read value from stdin.")
+@click.option("--project", default=None, help="Target project for project-scoped keys.")
+@click.pass_context
+def config_set(
+    ctx: click.Context, key: str, value: str | None, use_stdin: bool, project: str | None
+) -> None:
+    """Set any config KEY to VALUE, leaving every other key untouched."""
     field = _config_field(key, for_set=True)
-    cfg = load_config()
-    setattr(cfg, key, field.parse(value))
-    save_config(cfg)
-    shown = "(hidden)" if field.secret else value
+    if field.secret:
+        raw_value = _resolve_secret_cli_input(value, use_stdin, key)
+    elif use_stdin:
+        if value is not None:
+            raise click.UsageError("Cannot pass both a positional value and --stdin.")
+        raw_value = sys.stdin.read().strip()
+    elif value is None:
+        raise click.UsageError(f"Missing argument 'VALUE' for config key {key!r}.")
+    else:
+        raw_value = value
+
+    target_project = project or ctx.obj.get("project_override")
+    if key == "secret_backend":
+        backend = _parse_secret_backend(raw_value)
+        config_module.switch_secret_backend(backend)  # type: ignore[arg-type]
+    elif key == "gateway_api_key":
+        set_key(raw_value, project=target_project)
+    elif key == "logfire_frontend_token":
+        config_module.set_logfire_frontend_token(raw_value, project=target_project)
+    elif key in _PROJECT_SCOPED_FIELDS:
+        parsed = (
+            secrets.validate_secret_input(key, raw_value)
+            if field.secret
+            else field.parse(raw_value)
+        )
+        cfg = load_config()
+        slug = config_module.effective_project_slug(cfg, target_project)
+        if (
+            slug == config_module.DEFAULT_PROJECT
+            and config_module.DEFAULT_PROJECT not in cfg.projects
+        ):
+            setattr(cfg, key, parsed)
+        else:
+            proj = config_module._ensure_mutable_project(cfg, slug)
+            setattr(proj, key, parsed)
+        save_config(cfg)
+    else:
+        cfg = load_config()
+        setattr(cfg, key, field.parse(raw_value))
+        save_config(cfg)
+
+    shown = "(hidden)" if field.secret else raw_value
     click.echo(f"Set {key} = {shown} in {config_path()}", err=True)
 
 
 @config.command("unset")
 @click.argument("key")
-def config_unset(key: str) -> None:
-    """Remove any config.toml KEY, leaving every other key untouched.
-
-    Unsetting a key that is already absent succeeds: the requested end state holds either
-    way, and a CLI that errors on it cannot be used to make config idempotent.
-    """
+@click.option("--project", default=None, help="Target project for project-scoped keys.")
+@click.pass_context
+def config_unset(ctx: click.Context, key: str, project: str | None) -> None:
+    """Remove any config KEY, leaving every other key untouched."""
     _config_field(key, for_set=False)
-    cfg = load_config()
-    setattr(cfg, key, None)
-    save_config(cfg)
+    target_project = project or ctx.obj.get("project_override")
+    if key == "gateway_api_key":
+        config_module.clear_gateway_key(project=target_project)
+    elif key in _PROJECT_SCOPED_FIELDS:
+        cfg = load_config()
+        slug = config_module.effective_project_slug(cfg, target_project)
+        default_val = False if key == "logfire_session_replay" else None
+        if (
+            slug == config_module.DEFAULT_PROJECT
+            and config_module.DEFAULT_PROJECT not in cfg.projects
+        ):
+            setattr(cfg, key, default_val)
+        else:
+            proj = config_module._ensure_mutable_project(cfg, slug)
+            setattr(proj, key, default_val)
+        save_config(cfg)
+    else:
+        cfg = load_config()
+        setattr(cfg, key, None)
+        save_config(cfg)
     click.echo(f"Unset {key} in {config_path()}", err=True)
+
+
+@config.command("set-secret-backend")
+@click.argument("backend", type=click.Choice(["file", "keyring"]))
+def config_set_secret_backend(backend: str) -> None:
+    """Switch secret storage between 'file' (credentials.toml) and 'keyring'."""
+    config_module.switch_secret_backend(backend)  # type: ignore[arg-type]
+    click.echo(f"Secret backend set to {backend}", err=True)
 
 
 @config.command("get")
 @click.option("--show-key", is_flag=True, help="Reveal the full gateway API key.")
 @click.option("--json", "as_json", is_flag=True, help="Emit JSON instead of a table.")
-def config_get(show_key: bool, as_json: bool) -> None:
-    """Show the current config, masking the gateway key by default.
-
-    Logfire credentials, including the restricted frontend token, are never revealed,
-    even with ``--show-key``: that flag governs only the gateway key. Only their presence
-    is shown.
-    """
+@click.option("--project", default=None, help="Inspect config for a specific project.")
+@click.pass_context
+def config_get(ctx: click.Context, show_key: bool, as_json: bool, project: str | None) -> None:
+    """Show the current config, masking secrets by default."""
     cfg = load_config()
-    data = cfg.model_dump(mode="json")
-    if config_module.gateway_key_present(cfg) and not show_key:
-        data["gateway_api_key"] = f"sk-…{cfg.gateway_api_key[-4:]}" if cfg.gateway_api_key else True
-    data["logfire_token"] = config_module.logfire_token_present(cfg)
-    data["logfire_api_key"] = config_module.logfire_api_key_present(cfg)
-    data["logfire_read_key"] = config_module.logfire_read_key_present(cfg)
-    data["logfire_write_key"] = config_module.logfire_write_key_present(cfg)
-    data["logfire_frontend_token"] = cfg.logfire_frontend_token is not None
+    target_project = project or ctx.obj["project"]
+    slug, proj = config_module.get_project_config(cfg, target_project)
+    resolved_gw = config_module.resolve_gateway_key(cfg, project=slug)
+    raw_gw = proj.gateway_api_key if proj.gateway_api_key is not None else cfg.gateway_api_key
+
+    data: dict[str, Any] = {
+        "active_project": config_module.effective_project_slug(cfg),
+        "project": slug,
+        "secret_backend": cfg.secret_backend,
+        "gateway_api_key": None,
+        "model": cfg.model,
+        "local_cli_default": cfg.local_cli_default,
+        "port": cfg.port,
+        "concurrency": cfg.concurrency,
+        "db_path": str(cfg.db_path) if cfg.db_path is not None else None,
+        "logfire_token": config_module.logfire_token_present(cfg, project=slug),
+        "logfire_api_key": config_module.logfire_api_key_present(cfg, project=slug),
+        "logfire_read_key": config_module.logfire_read_key_present(cfg, project=slug),
+        "logfire_write_key": config_module.logfire_write_key_present(cfg, project=slug),
+        "logfire_explore_url": proj.logfire_explore_url,
+        "logfire_frontend_trace_url": proj.logfire_frontend_trace_url,
+        "logfire_frontend_token": proj.logfire_frontend_token is not None,
+        "logfire_session_replay": proj.logfire_session_replay,
+    }
+    if show_key:
+        data["gateway_api_key"] = resolved_gw
+    elif config_module.gateway_key_present(cfg, project=slug):
+        if secrets.is_env_ref(raw_gw):
+            data["gateway_api_key"] = raw_gw
+        elif resolved_gw and config_module.resolve_gateway_key(cfg, project=slug) == resolved_gw:
+            data["gateway_api_key"] = (
+                f"sk-…{resolved_gw[-4:]}"
+                if (proj.gateway_api_key is not None or cfg.gateway_api_key is not None)
+                else True
+            )
+        else:
+            data["gateway_api_key"] = True
     emit(data, as_json, columns=list(data.keys()))
 
 
@@ -1670,7 +1951,7 @@ def config_path_cmd() -> None:
 
 @config.command("edit")
 def config_edit() -> None:
-    """Open the config file in $EDITOR."""
+    """Open the non-secret config.toml file in $EDITOR."""
     path = config_path()
     if not path.exists():
         save_config(load_config())
@@ -1679,51 +1960,73 @@ def config_edit() -> None:
 
 @config.command("set-logfire-token")
 @click.argument("token", required=False)
-def config_set_logfire_token(token: str | None) -> None:
-    """Store the Logfire write token (for tracing) in the config file."""
-    if token is None:
-        token = click.prompt("Logfire token", hide_input=True)
-    config_module.set_logfire_token(token)
+@click.option("--stdin", "use_stdin", is_flag=True, help="Read the token from stdin.")
+@click.option("--project", default=None, help="Target project (default: active project).")
+@click.pass_context
+def config_set_logfire_token(
+    ctx: click.Context, token: str | None, use_stdin: bool, project: str | None
+) -> None:
+    """Store the Logfire write token (for tracing) in private credential storage."""
+    resolved = _resolve_secret_cli_input(token, use_stdin, "Logfire token")
+    config_module.set_logfire_token(resolved, project=project or ctx.obj.get("project_override"))
     click.echo(f"Saved Logfire token to {config_path()}", err=True)
 
 
 @config.command("set-logfire-key")
 @click.argument("key", required=False)
-def config_set_logfire_key(key: str | None) -> None:
+@click.option("--stdin", "use_stdin", is_flag=True, help="Read the key from stdin.")
+@click.option("--project", default=None, help="Target project (default: active project).")
+@click.pass_context
+def config_set_logfire_key(
+    ctx: click.Context, key: str | None, use_stdin: bool, project: str | None
+) -> None:
     """Store one Logfire API key as both the read and write keys."""
-    if key is None:
-        key = click.prompt("Logfire API key", hide_input=True)
-    config_module.set_logfire_api_key(key)
+    resolved = _resolve_secret_cli_input(key, use_stdin, "Logfire API key")
+    config_module.set_logfire_api_key(resolved, project=project or ctx.obj.get("project_override"))
     click.echo(f"Saved Logfire API key to {config_path()}", err=True)
 
 
 @config.command("set-logfire-read-key")
 @click.argument("key", required=False)
-def config_set_logfire_read_key(key: str | None) -> None:
+@click.option("--stdin", "use_stdin", is_flag=True, help="Read the key from stdin.")
+@click.option("--project", default=None, help="Target project (default: active project).")
+@click.pass_context
+def config_set_logfire_read_key(
+    ctx: click.Context, key: str | None, use_stdin: bool, project: str | None
+) -> None:
     """Store the Logfire read key (query traces and hosted datasets in the source project)."""
-    if key is None:
-        key = click.prompt("Logfire read key", hide_input=True)
-    config_module.set_logfire_read_key(key)
+    resolved = _resolve_secret_cli_input(key, use_stdin, "Logfire read key")
+    config_module.set_logfire_read_key(resolved, project=project or ctx.obj.get("project_override"))
     click.echo(f"Saved Logfire read key to {config_path()}", err=True)
 
 
 @config.command("set-logfire-write-key")
 @click.argument("key", required=False)
-def config_set_logfire_write_key(key: str | None) -> None:
+@click.option("--stdin", "use_stdin", is_flag=True, help="Read the key from stdin.")
+@click.option("--project", default=None, help="Target project (default: active project).")
+@click.pass_context
+def config_set_logfire_write_key(
+    ctx: click.Context, key: str | None, use_stdin: bool, project: str | None
+) -> None:
     """Store the Logfire write key (push datasets to the valcore project)."""
-    if key is None:
-        key = click.prompt("Logfire write key", hide_input=True)
-    config_module.set_logfire_write_key(key)
+    resolved = _resolve_secret_cli_input(key, use_stdin, "Logfire write key")
+    config_module.set_logfire_write_key(
+        resolved, project=project or ctx.obj.get("project_override")
+    )
     click.echo(f"Saved Logfire write key to {config_path()}", err=True)
 
 
 @config.command("set-logfire-explore-url")
 @click.argument("url", required=False)
-def config_set_logfire_explore_url(url: str | None) -> None:
+@click.option("--project", default=None, help="Target project (default: active project).")
+@click.pass_context
+def config_set_logfire_explore_url(
+    ctx: click.Context, url: str | None, project: str | None
+) -> None:
     """Store a fallback Logfire SQL Workbench URL if the read key cannot resolve the project."""
     if url is None:
         url = click.prompt("Logfire SQL Workbench URL")
-    config_module.set_logfire_explore_url(url)
+    config_module.set_logfire_explore_url(url, project=project or ctx.obj.get("project_override"))
     click.echo(f"Saved Logfire SQL Workbench URL to {config_path()}", err=True)
 
 
@@ -1764,6 +2067,8 @@ def logfire_push(
     rows = store.list_rows(ds.id)
     label_set, annotations = _primary_ground_truth(store, ds.id, rows)
 
+    project_override = (ctx.obj or {}).get("project_override")
+    project_kwargs = {"project": project_override} if project_override is not None else {}
     result = asyncio.run(
         logfire_io.push_dataset(
             ds,
@@ -1773,6 +2078,7 @@ def logfire_push(
             name=name,
             description=description,
             on_conflict=on_conflict,
+            **project_kwargs,
         )
     )
     emit(result, as_json=False, columns=["id", "name", "case_count"])
@@ -1836,6 +2142,8 @@ def logfire_pull_cmd(
         parsed = datetime.fromisoformat(value)
         return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
+    project_override = (ctx.obj or {}).get("project_override")
+    project_kwargs = {"project": project_override} if project_override is not None else {}
     result = asyncio.run(
         logfire_pull.pull_records(
             sql,
@@ -1844,6 +2152,7 @@ def logfire_pull_cmd(
             min_timestamp=parse_ts(min_timestamp),
             max_timestamp=parse_ts(max_timestamp),
             label_column=label_column,
+            **project_kwargs,
         )
     )
     store = _store(ctx)
@@ -1881,9 +2190,12 @@ def logfire_pull_cmd(
 
 @logfire_group.command("list")
 @click.option("--json", "as_json", is_flag=True, help="Emit JSON instead of a table.")
-def logfire_list(as_json: bool) -> None:
+@click.pass_context
+def logfire_list(ctx: click.Context, as_json: bool) -> None:
     """List hosted datasets in the Logfire project the read key is scoped to."""
-    rows = asyncio.run(logfire_io.list_hosted_datasets())
+    project_override = (ctx.obj or {}).get("project_override")
+    project_kwargs = {"project": project_override} if project_override is not None else {}
+    rows = asyncio.run(logfire_io.list_hosted_datasets(**project_kwargs))
     emit(rows, as_json, columns=["name", "case_count", "description"])
 
 
@@ -1898,7 +2210,9 @@ def logfire_list(as_json: bool) -> None:
 @click.pass_context
 def logfire_fetch(ctx: click.Context, source_name: str, name: str | None, description: str) -> None:
     """Create a local dataset from a hosted Logfire dataset."""
-    result = asyncio.run(logfire_io.fetch_hosted_dataset(source_name))
+    project_override = (ctx.obj or {}).get("project_override")
+    project_kwargs = {"project": project_override} if project_override is not None else {}
+    result = asyncio.run(logfire_io.fetch_hosted_dataset(source_name, **project_kwargs))
     store = _store(ctx)
     dataset = store.create_dataset(
         name=(name or "").strip() or result.name,

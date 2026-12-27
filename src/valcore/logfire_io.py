@@ -15,13 +15,13 @@ the read key for the source project, which needs ``project:read_datasets`` (SQL 
 uses ``project:read`` separately).
 """
 
-from typing import Any, Literal
+from typing import Any, Literal, NoReturn
 
 from pydantic import BaseModel
 from pydantic_evals import Dataset as EvalsDataset
 from pydantic_evals.dataset import Case
 
-from valcore import config
+from valcore import config, secrets
 from valcore.errors import ConfigError, ContractError
 from valcore.models import Dataset as VDataset
 from valcore.models import DatasetRow
@@ -55,7 +55,7 @@ def _import_async_client() -> Any:
     return AsyncLogfireAPIClient
 
 
-def _resolve_write_key(api_key: str | None) -> str:
+def _resolve_write_key(api_key: str | None, *, project: str | None = None) -> str:
     """Resolve the write key from the argument, falling back to stored config.
 
     Raises :class:`ConfigError` naming both the CLI command to set the key and the two scopes it
@@ -64,7 +64,7 @@ def _resolve_write_key(api_key: str | None) -> str:
     """
     if api_key is not None:
         return api_key
-    stored = config.resolve_logfire_write_key(config.load_config())
+    stored = config.resolve_logfire_write_key(config.load_config(), project=project)
     if stored is not None:
         return stored
     scopes = " and ".join(_WRITE_SCOPES)
@@ -74,7 +74,7 @@ def _resolve_write_key(api_key: str | None) -> str:
     )
 
 
-def _resolve_read_key(api_key: str | None) -> str:
+def _resolve_read_key(api_key: str | None, *, project: str | None = None) -> str:
     """Resolve the read key from the argument, falling back to stored config.
 
     Hosted list/fetch need ``project:read_datasets`` on the source project. The write key is
@@ -82,13 +82,31 @@ def _resolve_read_key(api_key: str | None) -> str:
     """
     if api_key is not None:
         return api_key
-    stored = config.resolve_logfire_read_key(config.load_config())
+    stored = config.resolve_logfire_read_key(config.load_config(), project=project)
     if stored is not None:
         return stored
     raise ConfigError(
         f"No Logfire API key configured. Run '{_SET_READ_KEY_COMMAND}' with a key that carries "
         f"the {_READ_DATASETS_SCOPE} scope."
     )
+
+
+def _raise_sanitized_contract_error(
+    exc: Exception, *, scopes: str, known_key: str | None
+) -> NoReturn:
+    """Raise ``ContractError`` with auth classification and secrets scrubbed from the message."""
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    message = str(exc).lower()
+    if status in (401, 403) or any(
+        token in message for token in ("401", "403", "unauthorized", "forbidden")
+    ):
+        raise ContractError(
+            f"Logfire request was unauthorized; check that your key carries {scopes}."
+        ) from exc
+    extra = [known_key] if known_key else ()
+    raise ContractError(secrets.redact_secrets(str(exc), extra)) from exc
 
 
 def _summary_dict(summary: dict) -> dict:
@@ -127,6 +145,7 @@ async def push_dataset(
     label_set: Any = None,
     annotations: list[Any] | None = None,
     api_key: str | None = None,
+    project: str | None = None,
     name: str | None = None,
     description: str | None = None,
     on_conflict: Literal["update", "error"] = "update",
@@ -143,7 +162,7 @@ async def push_dataset(
     become ``None`` rather than being omitted, so the shape is stable for callers. There is no
     URL field on ``DatasetDetail`` and none is synthesized here.
     """
-    resolved_key = _resolve_write_key(api_key)
+    resolved_key = _resolve_write_key(api_key, project=project)
     AsyncLogfireAPIClient = _import_async_client()
 
     # wrap_output: the hosted API types ``expected_output`` as a dictionary and rejects a scalar
@@ -160,8 +179,10 @@ async def push_dataset(
                 description=description,
                 on_case_conflict=on_conflict,
             )
-    except Exception as exc:
-        raise ContractError(str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001 — translate SDK/HTTP errors cleanly with redaction
+        _raise_sanitized_contract_error(
+            exc, scopes=" and ".join(_WRITE_SCOPES), known_key=resolved_key
+        )
 
     return {
         "id": str(detail["id"]),
@@ -171,31 +192,35 @@ async def push_dataset(
     }
 
 
-async def list_hosted_datasets(*, api_key: str | None = None) -> list[dict]:
+async def list_hosted_datasets(
+    *, api_key: str | None = None, project: str | None = None
+) -> list[dict]:
     """List hosted datasets in the project the read key is scoped to."""
-    resolved_key = _resolve_read_key(api_key)
+    resolved_key = _resolve_read_key(api_key, project=project)
     AsyncLogfireAPIClient = _import_async_client()
     try:
         async with AsyncLogfireAPIClient(api_key=resolved_key) as client:
             summaries = await client.list_datasets()
-    except Exception as exc:
-        raise ContractError(str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001 — translate SDK/HTTP errors cleanly with redaction
+        _raise_sanitized_contract_error(exc, scopes=_READ_DATASETS_SCOPE, known_key=resolved_key)
     return [_summary_dict(summary) for summary in summaries]
 
 
-async def fetch_hosted_dataset(id_or_name: str, *, api_key: str | None = None) -> HostedFetch:
+async def fetch_hosted_dataset(
+    id_or_name: str, *, api_key: str | None = None, project: str | None = None
+) -> HostedFetch:
     """Fetch one hosted dataset and map it into valcore dataset fields.
 
     Calls ``get_dataset`` without type arguments so the response stays a raw export dict.
     Typed parsing would try to deserialize evaluator classes this process may not have.
     """
-    resolved_key = _resolve_read_key(api_key)
+    resolved_key = _resolve_read_key(api_key, project=project)
     AsyncLogfireAPIClient = _import_async_client()
     try:
         async with AsyncLogfireAPIClient(api_key=resolved_key) as client:
             exported = await client.get_dataset(id_or_name)
-    except Exception as exc:
-        raise ContractError(str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001 — translate SDK/HTTP errors cleanly with redaction
+        _raise_sanitized_contract_error(exc, scopes=_READ_DATASETS_SCOPE, known_key=resolved_key)
 
     evals_dataset = _exported_to_evals(exported, id_or_name)
     name, columns, label_schema, prepared, row_annotations = evals_to_dataset_fields(

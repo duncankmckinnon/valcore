@@ -288,17 +288,24 @@ source of truth (`scripts/sync_command_table.py --check` fails CI if the two dri
 | `valcore agent prompt-sync unlink <agent>` | Remove the local sync link. |
 | `valcore agent import <file>` | Import a YAML or JSON AgentSpec and its valcore binding. |
 | `valcore agent export <agent>` | Export an agent version as a YAML AgentSpec with its valcore binding. |
-| `valcore config set <key> <value>` | Set any config key, including `model`, `local_cli_default`, `port`, `concurrency`, and `db_path`. |
+| `valcore config set <key> [value]` | Set any config key, including `model`, `local_cli_default`, `port`, `concurrency`, `db_path`, and `secret_backend`. |
 | `valcore config unset <key>` | Remove any config key. |
-| `valcore config set-key [KEY]` | Store the gateway API key in the config file. |
-| `valcore config set-logfire-token [TOKEN]` | Store the Logfire tracing token in the config file. |
+| `valcore config set-key [KEY]` | Store the gateway API key (global or `--project` override). |
+| `valcore config set-logfire-token [TOKEN]` | Store the Logfire tracing token for the active or `--project` workspace. |
 | `valcore config set-logfire-key [KEY]` | Store one Logfire API key as both the read and write keys. |
 | `valcore config set-logfire-read-key [KEY]` | Store the Logfire read key (query traces and hosted datasets in the source project). |
 | `valcore config set-logfire-write-key [KEY]` | Store the Logfire write key (push datasets to the valcore project). |
 | `valcore config set-logfire-explore-url [URL]` | Optional fallback SQL Workbench URL if the read key cannot resolve the project. |
-| `valcore config get` | Show the current config (the key is masked unless `--show-key`). |
+| `valcore config set-secret-backend <file\|keyring>` | Switch secret storage between `credentials.toml` (`0600`) and OS keyring. |
+| `valcore config get` | Show the current config (secrets are masked unless `--show-key`). |
 | `valcore config path` | Print the path to the config file. |
-| `valcore config edit` | Open the config file in `$EDITOR`. |
+| `valcore config edit` | Open the non-secret config file in `$EDITOR`. |
+| `valcore project list` | List workspace projects and mark the active one. |
+| `valcore project create <name>` | Create an isolated workspace project (`--slug`, `--description`, `--use`). |
+| `valcore project use <slug>` | Switch the active workspace project. |
+| `valcore project show [slug]` | Show metadata and credential status for a project. |
+| `valcore project update <slug>` | Update a project's display name or description. |
+| `valcore project delete <slug>` | Delete a non-default project and its local workspace database. |
 | `valcore logfire pull` | Create a dataset from a Logfire SQL query (`--sql` or `--sql-file`, `--name`, `--count`). |
 | `valcore logfire list` | List hosted datasets in the source Logfire project. |
 | `valcore logfire fetch <name>` | Create a local dataset from a hosted Logfire dataset. |

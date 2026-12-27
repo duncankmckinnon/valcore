@@ -1,6 +1,6 @@
 """FastAPI dependencies shared across resource routers."""
 
-import functools
+from pathlib import Path
 from typing import Annotated
 
 from fastapi import Depends
@@ -11,17 +11,37 @@ from valcore.logfire_prompt_variables import PromptVariableAdapter
 from valcore.settings import get_settings, is_local_cli_model
 from valcore.store import Store, create_engine, init_db
 
+_stores: dict[Path, Store] = {}
 
-@functools.lru_cache
+
 def get_store() -> Store:
-    """Return the process-wide Store, creating the engine and tables on first use.
+    """Return the Store for the active project's database path, creating it on first use.
 
-    Cached so a single engine is shared across requests. Tests override this via
+    Keyed by resolved DB path so switching active projects takes effect immediately
+    without restarting the server. Tests override this via
     ``app.dependency_overrides[get_store]``.
     """
-    engine = create_engine(get_settings().db_path)
-    init_db(engine)
-    return Store(engine)
+    db_path = get_settings().db_path
+    store = _stores.get(db_path)
+    if store is None:
+        engine = create_engine(db_path)
+        init_db(engine)
+        store = Store(engine)
+        _stores[db_path] = store
+    return store
+
+
+def dispose_store_for_path(db_path: Path) -> None:
+    """Dispose and evict any cached Store/engine for ``db_path``."""
+    store = _stores.pop(db_path, None)
+    if store is not None:
+        store.engine.dispose()
+
+
+def clear_store_cache() -> None:
+    """Dispose and clear all cached Stores (used on shutdown and between tests)."""
+    for db_path in list(_stores):
+        dispose_store_for_path(db_path)
 
 
 def require_gateway_key_unless_local() -> None:

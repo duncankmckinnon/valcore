@@ -49,17 +49,24 @@ command here first, then regenerate with `scripts/sync_command_table.py`.
 | `valcore agent prompt-sync unlink <agent>` | Remove the local sync link. |
 | `valcore agent import <file>` | Import a YAML or JSON AgentSpec and its valcore binding. |
 | `valcore agent export <agent>` | Export an agent version as a YAML AgentSpec with its valcore binding. |
-| `valcore config set <key> <value>` | Set any config key, including `model`, `local_cli_default`, `port`, `concurrency`, and `db_path`. |
+| `valcore config set <key> [value]` | Set any config key, including `model`, `local_cli_default`, `port`, `concurrency`, `db_path`, and `secret_backend`. |
 | `valcore config unset <key>` | Remove any config key. |
-| `valcore config set-key [KEY]` | Store the gateway API key in the config file. |
-| `valcore config set-logfire-token [TOKEN]` | Store the Logfire tracing token in the config file. |
+| `valcore config set-key [KEY]` | Store the gateway API key (global or `--project` override). |
+| `valcore config set-logfire-token [TOKEN]` | Store the Logfire tracing token for the active or `--project` workspace. |
 | `valcore config set-logfire-key [KEY]` | Store one Logfire API key as both the read and write keys. |
 | `valcore config set-logfire-read-key [KEY]` | Store the Logfire read key (query traces and hosted datasets in the source project). |
 | `valcore config set-logfire-write-key [KEY]` | Store the Logfire write key (push datasets to the valcore project). |
 | `valcore config set-logfire-explore-url [URL]` | Optional fallback SQL Workbench URL if the read key cannot resolve the project. |
-| `valcore config get` | Show the current config (the key is masked unless `--show-key`). |
+| `valcore config set-secret-backend <file\|keyring>` | Switch secret storage between `credentials.toml` (`0600`) and OS keyring. |
+| `valcore config get` | Show the current config (secrets are masked unless `--show-key`). |
 | `valcore config path` | Print the path to the config file. |
-| `valcore config edit` | Open the config file in `$EDITOR`. |
+| `valcore config edit` | Open the non-secret config file in `$EDITOR`. |
+| `valcore project list` | List workspace projects and mark the active one. |
+| `valcore project create <name>` | Create an isolated workspace project (`--slug`, `--description`, `--use`). |
+| `valcore project use <slug>` | Switch the active workspace project. |
+| `valcore project show [slug]` | Show metadata and credential status for a project. |
+| `valcore project update <slug>` | Update a project's display name or description. |
+| `valcore project delete <slug>` | Delete a non-default project and its local workspace database. |
 | `valcore logfire pull` | Create a dataset from a Logfire SQL query (`--sql` or `--sql-file`, `--name`, `--count`). |
 | `valcore logfire list` | List hosted datasets in the source Logfire project. |
 | `valcore logfire fetch <name>` | Create a local dataset from a hosted Logfire dataset. |
@@ -73,12 +80,13 @@ command here first, then regenerate with `scripts/sync_command_table.py`.
 ## Global
 
 ```
-valcore [--db FILE] [--version] COMMAND [ARGS]...
+valcore [--db FILE] [-p|--project SLUG] [--version] COMMAND [ARGS]...
 ```
 
 | Option | Meaning |
 |---|---|
 | `--db FILE` | Override the SQLite database path. |
+| `-p, --project SLUG` | Select the workspace project for this command (env: `VALCORE_PROJECT`). |
 | `--version` | Print the version and exit. Same string as `valcore version`. |
 
 **Watch the name collision:** at the top level `--version` prints the tool version, but
@@ -273,17 +281,32 @@ persists nothing, not even its dataset half.
 
 | Subcommand | Purpose |
 |---|---|
-| `set-key [KEY]` | Store the Pydantic AI gateway key. Prompts hidden if omitted. |
-| `set-logfire-token [TOKEN]` | Store the Logfire tracing token. |
-| `set-logfire-key [KEY]` | Store one Logfire API key as both read and write. |
-| `set-logfire-read-key [KEY]` | Store the Logfire read key (query traces and hosted datasets in the source project). |
-| `set-logfire-write-key [KEY]` | Store the Logfire write key (push datasets to the valcore project). |
-| `set-logfire-explore-url [URL]` | Optional fallback SQL Workbench URL if the read key cannot resolve the project. |
-| `set KEY VALUE` | Set any config key. Covers every key, including the ones with no named command. |
-| `unset KEY` | Remove any config key. Succeeds whether or not it was set. |
-| `get [--show-key] [--json]` | Show config. The key is masked unless `--show-key`. |
+| `set-key [KEY]` | Store the Pydantic AI gateway key (`--stdin`, `--project` for override). Prompts hidden if omitted. |
+| `set-logfire-token [TOKEN]` | Store the Logfire tracing token (`--stdin`, `--project`). |
+| `set-logfire-key [KEY]` | Store one Logfire API key as both read and write (`--stdin`, `--project`). |
+| `set-logfire-read-key [KEY]` | Store the Logfire read key (`--stdin`, `--project`). |
+| `set-logfire-write-key [KEY]` | Store the Logfire write key (`--stdin`, `--project`). |
+| `set-logfire-explore-url [URL]` | Optional fallback SQL Workbench URL (`--project`). |
+| `set-secret-backend <file\|keyring>` | Switch secret storage between `credentials.toml` and OS keyring. |
+| `set KEY VALUE` | Set any config key (`--stdin`, `--project`). Omit `VALUE` for a hidden prompt on secret keys. |
+| `unset KEY` | Remove any config key (`--project` for project-scoped keys). |
+| `get [--show-key] [--json]` | Show config (`--project` to inspect a specific project). |
 | `path` | Print the config file path. |
-| `edit` | Open the config file in `$EDITOR`. |
+| `edit` | Open the non-secret config file in `$EDITOR`. |
+
+### `valcore project`
+
+| Subcommand | Purpose |
+|---|---|
+| `list [--json]` | List workspace projects and mark the active one. |
+| `create NAME [--slug] [--description] [--use]` | Create an isolated workspace project. |
+| `use SLUG` | Switch the active workspace project. |
+| `show [SLUG] [--json]` | Show project metadata and credential status. |
+| `update SLUG [--name] [--description]` | Update a project's name or description. |
+| `delete SLUG [--yes]` | Delete a non-default project and its workspace database. |
+
+Slugs are 1-64 lowercase letters, digits, `-` or `_`; `default` and the Windows device names
+(`con`, `prn`, `aux`, `nul`, `com1`–`com9`, `lpt1`–`lpt9`) are reserved.
 
 [Configuration](#configuration) lists every valid key and the value each accepts; `set`
 validates against that before writing, so a bad model string or an unknown local CLI is
@@ -350,13 +373,18 @@ CLI. There is no command or flag for it here; do not go looking for one. See
 `$HOME` (normally `C:\Users\<name>`) and access is controlled by filesystem ACLs.
 On POSIX systems the file is written with mode `0600`.
 
-These fourteen keys are the complete set. `config set` accepts any of them except
-`logfire_api_key`; `config unset` accepts all fourteen. Anything else is refused with an
-error naming the valid keys.
+These keys cover `config.toml` and private credential storage (`gateway_api_key`, `logfire_*`).
+`config set` accepts scalar configuration and secret keys (except `logfire_api_key`);
+`config unset` accepts them as well. Multi-project lifecycle and switching (`active_project`,
+`projects`) are managed via `valcore project`. Anything else is refused with an error naming
+the valid keys.
 
 | Key | Accepted value | Meaning |
 |---|---|---|
-| `gateway_api_key` | string | Pydantic AI gateway key, exported as `PYDANTIC_AI_GATEWAY_API_KEY`. |
+| `active_project` | project slug (*use `valcore project use`*) | Currently active workspace project slug (`default` by default). |
+| `secret_backend` | `file` or `keyring` | Secret storage backend (`credentials.toml` or OS keyring). |
+| `projects` | *managed via `valcore project`* | Per-project configs, workspace descriptions, and credential overrides. |
+| `gateway_api_key` | string or `env:VAR` | Pydantic AI gateway key, exported as `PYDANTIC_AI_GATEWAY_API_KEY`. |
 | `model` | `gateway/<provider>:<model>` or `local/<cli>` | Default model. Validated on write. |
 | `local_cli_default` | `claude`, `codex`, or `cursor` | Local CLI used as the default model. Outranks `model`. |
 | `port` | integer >= 1 | Default port for `serve`. |

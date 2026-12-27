@@ -270,3 +270,59 @@ async def test_undecodable_stdout_is_replaced_rather_than_raising() -> None:
     result = await agent.run("rate this")
 
     assert result.output == JudgeOutput(verdict="pass")
+
+
+@pytest.mark.anyio
+async def test_cli_bridge_model_strips_secrets_from_subprocess_env_and_redacts_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PYDANTIC_AI_GATEWAY_API_KEY", "sk-secret-gateway-123456")
+    monkeypatch.setenv("LOGFIRE_TOKEN", "pylf_v1_us_secretlogfire123")
+    monkeypatch.setenv("NON_SECRET_VAR", "visible-to-cli")
+
+    class EnvEchoAdapter:
+        cli_name = "echo"
+
+        def build_invocation(self, **_kwargs: object) -> list[str]:
+            code = (
+                "import os, json; "
+                "print(json.dumps({'verdict': 'ok', "
+                "'gw': os.environ.get('PYDANTIC_AI_GATEWAY_API_KEY'), "
+                "'lf': os.environ.get('LOGFIRE_TOKEN'), "
+                "'safe': os.environ.get('NON_SECRET_VAR')}))"
+            )
+            return [sys.executable, "-c", code]
+
+        def parse_output(self, stdout: str) -> tuple[str, RequestUsage]:
+            import json
+
+            data = json.loads(stdout)
+            assert data["gw"] is None
+            assert data["lf"] is None
+            assert data["safe"] == "visible-to-cli"
+            return json.dumps({"verdict": "pass"}), RequestUsage()
+
+    agent = Agent(CliBridgeModel(EnvEchoAdapter()), output_type=JudgeOutput, instructions="x")
+    res = await agent.run("test")
+    assert res.output == JudgeOutput(verdict="pass")
+
+    class SecretLeakingFailureAdapter:
+        cli_name = "fail"
+
+        def build_invocation(self, **_kwargs: object) -> list[str]:
+            return [
+                sys.executable,
+                "-c",
+                "import sys; sys.stderr.write('failed with sk-secret-gateway-123456'); sys.exit(1)",
+            ]
+
+        def parse_output(self, stdout: str) -> tuple[str, RequestUsage]:
+            raise AssertionError("unused")
+
+    bad_agent = Agent(
+        CliBridgeModel(SecretLeakingFailureAdapter()), output_type=JudgeOutput, instructions="x"
+    )
+    with pytest.raises(RuntimeError) as excinfo:
+        await bad_agent.run("test")
+    assert "sk-secret-gateway-123456" not in str(excinfo.value)
+    assert "[REDACTED]" in str(excinfo.value)
