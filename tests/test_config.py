@@ -8,8 +8,10 @@ from pathlib import Path
 
 import pytest
 
-from valcore import settings
+from valcore import config as config_module
+from valcore import secrets, settings
 from valcore.config import (
+    DEFAULT_PROJECT,
     FileConfig,
     apply_gateway_key,
     apply_logfire_token,
@@ -18,16 +20,23 @@ from valcore.config import (
     clear_logfire_read_key,
     clear_logfire_token,
     clear_logfire_write_key,
+    create_project,
+    delete_project,
+    effective_project_slug,
     gateway_key_present,
+    list_project_configs,
     load_config,
     logfire_api_key_present,
     logfire_read_key_present,
     logfire_token_present,
     logfire_write_key_present,
     require_gateway_key,
+    resolve_gateway_key,
     resolve_logfire_read_key,
+    resolve_logfire_token,
     resolve_logfire_write_key,
     save_config,
+    set_active_project,
     set_key,
     set_local_cli_default,
     set_logfire_api_key,
@@ -36,10 +45,23 @@ from valcore.config import (
     set_logfire_read_key,
     set_logfire_token,
     set_logfire_write_key,
+    switch_secret_backend,
+    sync_gateway_key_env,
     sync_logfire_token_env,
+    update_project,
+    validate_logfire_explore_url,
+    validate_logfire_frontend_token,
 )
-from valcore.errors import ConfigError
-from valcore.paths import config_path, default_db_path, home_dir
+from valcore.errors import ConfigError, ContractError, NotFoundError
+from valcore.paths import (
+    config_path,
+    credentials_path,
+    default_db_path,
+    home_dir,
+    project_db_path,
+    project_dir,
+    warn_if_permissive,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -68,6 +90,22 @@ def test_home_dir_creates_state_directory_and_is_idempotent(_home: Path) -> None
     assert again == created
     if os.name != "nt":
         assert _mode(again) == 0o700
+
+
+def test_project_paths_and_permission_warnings(_home: Path) -> None:
+    assert credentials_path() == _home / "credentials.toml"
+    assert project_db_path("default") == default_db_path()
+    assert project_db_path("prod-app") == _home / "projects" / "prod-app" / "valcore.db"
+    if os.name != "nt":
+        assert _mode(_home / "projects" / "prod-app") == 0o700
+        _home.chmod(0o755)
+        with pytest.warns(UserWarning, match="chmod 700"):
+            warn_if_permissive(_home, 0o700)
+        _home.chmod(0o700)
+
+    for bad_slug in ("", "../etc", "a/b", "a\\b", "BadSlug", ".hidden"):
+        with pytest.raises(ValueError, match="Invalid project slug"):
+            project_dir(bad_slug)
 
 
 def test_load_config_missing_returns_all_none(_home: Path) -> None:
@@ -129,33 +167,36 @@ def test_clear_local_cli_default_preserves_other_fields() -> None:
 
 
 def test_save_load_round_trips_logfire_fields_only() -> None:
-    """A config with only the logfire fields set dumps only those lines."""
+    """Raw secrets go to credentials.toml (0600), not config.toml."""
     cfg = FileConfig(logfire_token="lf-write-token", logfire_api_key="lf-api-key")
     save_config(cfg)
 
-    content = config_path().read_text()
-    assert 'logfire_token = "lf-write-token"' in content
-    assert 'logfire_api_key = "lf-api-key"' in content
-    # No other fields were set, so no other lines should appear.
-    assert "gateway_api_key" not in content
-    assert "model" not in content
-    assert "port" not in content
-    assert "concurrency" not in content
-    assert "db_path" not in content
+    config_content = config_path().read_text()
+    assert "lf-write-token" not in config_content
+    assert "lf-api-key" not in config_content
+
+    creds_content = credentials_path().read_text()
+    assert 'logfire_token = "lf-write-token"' in creds_content
+    assert 'logfire_api_key = "lf-api-key"' in creds_content
+    if os.name != "nt":
+        assert _mode(credentials_path()) == 0o600
 
     loaded = load_config()
     assert loaded == cfg
 
 
 def test_dump_toml_omits_unset_logfire_fields() -> None:
-    """The dumper writes only non-None fields; logfire fields are no exception."""
+    """Raw gateway secret goes to credentials.toml; config.toml stays secret-free."""
     save_config(FileConfig(gateway_api_key="sk-secret"))
-    content = config_path().read_text()
-    assert "logfire_token" not in content
-    assert "logfire_api_key" not in content
-    assert "logfire_read_key" not in content
-    assert "logfire_write_key" not in content
-    assert "logfire_explore_url" not in content
+    config_content = config_path().read_text()
+    assert "sk-secret" not in config_content
+    assert "logfire_token" not in config_content
+    assert "logfire_api_key" not in config_content
+    assert "logfire_read_key" not in config_content
+    assert "logfire_write_key" not in config_content
+    assert "logfire_explore_url" not in config_content
+    creds_content = credentials_path().read_text()
+    assert 'gateway_api_key = "sk-secret"' in creds_content
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX permission modes do not apply on Windows")
@@ -436,9 +477,11 @@ def test_logfire_api_key_present_ignores_env(monkeypatch: pytest.MonkeyPatch) ->
 def test_save_load_round_trips_read_and_write_keys() -> None:
     cfg = FileConfig(logfire_read_key="lf-read", logfire_write_key="lf-write")
     save_config(cfg)
-    content = config_path().read_text()
-    assert 'logfire_read_key = "lf-read"' in content
-    assert 'logfire_write_key = "lf-write"' in content
+    assert "lf-read" not in config_path().read_text()
+    assert "lf-write" not in config_path().read_text()
+    creds_content = credentials_path().read_text()
+    assert 'logfire_read_key = "lf-read"' in creds_content
+    assert 'logfire_write_key = "lf-write"' in creds_content
     assert load_config() == cfg
 
 
@@ -680,3 +723,233 @@ def test_model_catalog_still_only_covers_gateway_routes() -> None:
     catalog = settings.model_catalog()
     routes_seen = {name.split(":", 1)[0] for name in catalog}
     assert routes_seen == set(settings.GATEWAY_ROUTES)
+
+
+# --- Multi-project config, secret migration, env:VAR, and validations -----------
+
+
+def test_legacy_config_toml_secrets_load_and_migrate_to_credentials_toml() -> None:
+    config_path().write_text(
+        'gateway_api_key = "sk-legacy"\n'
+        'logfire_token = "pylf_v1_us_legacy"\n'
+        'model = "gateway/openai:gpt-5"\n',
+        encoding="utf-8",
+    )
+    if os.name != "nt":
+        config_path().chmod(0o600)
+
+    loaded = load_config()
+    assert loaded.gateway_api_key == "sk-legacy"
+    assert loaded.logfire_token == "pylf_v1_us_legacy"
+    assert loaded.model == "gateway/openai:gpt-5"
+
+    save_config(loaded)
+    new_cfg_text = config_path().read_text()
+    assert "sk-legacy" not in new_cfg_text
+    assert "pylf_v1_us_legacy" not in new_cfg_text
+    assert 'model = "gateway/openai:gpt-5"' in new_cfg_text
+    assert "sk-legacy" in credentials_path().read_text()
+    assert "pylf_v1_us_legacy" in credentials_path().read_text()
+
+
+def test_projects_crud_isolation_and_settings_db_path() -> None:
+    assert effective_project_slug() == DEFAULT_PROJECT
+    slug, proj = create_project("Prod App", description="Production evaluations")
+    assert slug == "prod-app"
+    assert proj.name == "Prod App"
+
+    with pytest.raises(ContractError, match="already exists"):
+        create_project("Prod App")
+    with pytest.raises(ContractError, match="reserved"):
+        create_project("Default", slug="default")
+    with pytest.raises(ContractError, match="cannot be deleted"):
+        delete_project("default")
+
+    set_key("sk-global")
+    set_key("sk-prod-override", project="prod-app")
+    set_logfire_token("lf-default-tok", project="default")
+    set_logfire_token("lf-prod-tok", project="prod-app")
+    set_logfire_read_key("lf-prod-read", project="prod-app")
+    set_logfire_write_key("lf-prod-write", project="prod-app")
+
+    cfg = load_config()
+    assert resolve_gateway_key(cfg, project="default") == "sk-global"
+    assert resolve_gateway_key(cfg, project="prod-app") == "sk-prod-override"
+    assert resolve_logfire_token(cfg, project="default") == "lf-default-tok"
+    assert resolve_logfire_token(cfg, project="prod-app") == "lf-prod-tok"
+    assert resolve_logfire_read_key(cfg, project="default") is None
+    assert resolve_logfire_read_key(cfg, project="prod-app") == "lf-prod-read"
+    assert resolve_logfire_write_key(cfg, project="prod-app") == "lf-prod-write"
+
+    # Switching active project updates Settings.db_path
+    set_active_project("prod-app")
+    settings.get_settings.cache_clear()
+    assert settings.Settings().db_path == project_db_path("prod-app")
+
+    update_project("prod-app", name="Prod Renamed", description="New desc")
+    listed = dict(list_project_configs())
+    assert listed["prod-app"].name == "Prod Renamed"
+    assert listed["prod-app"].description == "New desc"
+
+    # Create a third project inheriting the global gateway key
+    create_project("Staging")
+    cfg = load_config()
+    assert resolve_gateway_key(cfg, project="staging") == "sk-global"
+
+    delete_project("prod-app")
+    assert effective_project_slug() == DEFAULT_PROJECT
+    with pytest.raises(NotFoundError):
+        effective_project_slug(project="prod-app")
+
+
+def test_env_ref_stored_in_config_toml_and_resolved_at_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CORP_GW_KEY", "sk-from-corp-env")
+    set_key("env:CORP_GW_KEY")
+
+    assert "env:CORP_GW_KEY" in config_path().read_text()
+    assert not credentials_path().exists()
+
+    cfg = load_config()
+    assert resolve_gateway_key(cfg) == "sk-from-corp-env"
+    assert gateway_key_present(cfg) is True
+
+    monkeypatch.delenv("CORP_GW_KEY")
+    assert resolve_gateway_key(load_config()) is None
+
+
+def test_sync_gateway_key_env_updates_and_clears(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PYDANTIC_AI_GATEWAY_API_KEY", "sk-stale")
+    sync_gateway_key_env(FileConfig())
+    assert "PYDANTIC_AI_GATEWAY_API_KEY" not in os.environ
+
+    sync_gateway_key_env(FileConfig(gateway_api_key="sk-fresh"))
+    assert os.environ["PYDANTIC_AI_GATEWAY_API_KEY"] == "sk-fresh"
+    assert config_module.is_external_env("PYDANTIC_AI_GATEWAY_API_KEY") is False
+
+
+def test_validate_logfire_explore_url_and_frontend_token() -> None:
+    assert (
+        validate_logfire_explore_url(" https://logfire-us.pydantic.dev/org/proj/explore ")
+        == "https://logfire-us.pydantic.dev/org/proj/explore"
+    )
+    for bad in (
+        "",
+        "http://logfire-us.pydantic.dev/org/proj/explore",
+        "javascript:alert(1)",
+        "https://user:pass@logfire-us.pydantic.dev/org/proj/explore",
+        "https://logfire-us.pydantic.dev/org\n/proj",
+    ):
+        with pytest.raises(ConfigError):
+            validate_logfire_explore_url(bad)
+
+    with pytest.raises(ConfigError, match="restricted browser token"):
+        validate_logfire_frontend_token("sk-private-key")
+    with pytest.raises(ConfigError, match="restricted browser token"):
+        validate_logfire_frontend_token("pylf_ak_private")
+    with pytest.raises(ConfigError, match="private"):
+        validate_logfire_frontend_token("my-write-tok", private_secrets=["my-write-tok"])
+    assert validate_logfire_frontend_token("pub_frontend_tok") == "pub_frontend_tok"
+
+
+def test_switch_secret_backend_migrates_between_file_and_keyring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kr_store: dict[tuple[str, str], str] = {}
+
+    class FakeKeyring:
+        def get_password(self, service: str, account: str) -> str | None:
+            return kr_store.get((service, account))
+
+        def set_password(self, service: str, account: str, value: str) -> None:
+            kr_store[(service, account)] = value
+
+        def delete_password(self, service: str, account: str) -> None:
+            kr_store.pop((service, account), None)
+
+    monkeypatch.setattr(secrets, "_get_keyring", lambda: FakeKeyring())
+
+    set_key("sk-global-mig")
+    create_project("Alpha")
+    set_logfire_token("lf-alpha-mig", project="alpha")
+    assert credentials_path().exists()
+
+    switch_secret_backend("keyring")
+    assert not credentials_path().exists()
+    assert load_config().secret_backend == "keyring"
+    assert resolve_gateway_key(load_config()) == "sk-global-mig"
+    assert resolve_logfire_token(load_config(), project="alpha") == "lf-alpha-mig"
+    assert kr_store
+
+    switch_secret_backend("file")
+    assert credentials_path().exists()
+    assert not kr_store
+    assert load_config().secret_backend == "file"
+    assert resolve_gateway_key(load_config()) == "sk-global-mig"
+    assert resolve_logfire_token(load_config(), project="alpha") == "lf-alpha-mig"
+
+
+def test_windows_reserved_device_names_rejected_as_project_slugs() -> None:
+    with pytest.raises(ConfigError, match="reserved device name"):
+        create_project("Con")
+    with pytest.raises(ConfigError, match="reserved device name"):
+        create_project("My App", slug="nul")
+    with pytest.raises(ConfigError, match="reserved device name"):
+        create_project("Printer", slug="lpt1")
+
+    slug_ok, _ = create_project("Console")
+    assert slug_ok == "console"
+    slug_com0, _ = create_project("Com Zero", slug="com0")
+    assert slug_com0 == "com0"
+
+    with pytest.raises(ValueError, match="Invalid project slug"):
+        project_db_path("aux")
+
+
+def test_delete_project_aborts_when_workspace_dir_is_locked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    create_project("Locked App")
+    db = project_db_path("locked-app")
+    db.touch()
+
+    def _raise_perm(_self: Path, _target: Path) -> Path:
+        raise PermissionError("file in use")
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "rename", _raise_perm)
+        with pytest.raises(ContractError, match="in use"):
+            delete_project("locked-app")
+
+    assert "locked-app" in load_config().projects
+    assert db.exists()
+
+
+def test_delete_project_rolls_back_workspace_dir_on_save_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    create_project("Rollback App")
+    db = project_db_path("rollback-app")
+    db.touch()
+
+    def _raise_save(_cfg: FileConfig) -> None:
+        raise RuntimeError("save failed")
+
+    monkeypatch.setattr("valcore.config.save_config", _raise_save)
+    with pytest.raises(RuntimeError, match="save failed"):
+        delete_project("rollback-app")
+
+    assert db.exists()
+    assert not list((home_dir() / "projects").glob(".trash-*"))
+
+
+def test_delete_project_removes_workspace_and_tombstones_on_success() -> None:
+    create_project("Clean App")
+    db = project_db_path("clean-app")
+    db.touch()
+
+    delete_project("clean-app")
+
+    assert not (home_dir() / "projects" / "clean-app").exists()
+    assert not list((home_dir() / "projects").glob(".trash-*"))

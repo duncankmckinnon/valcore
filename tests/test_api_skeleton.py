@@ -215,3 +215,47 @@ async def test_eventbus_supports_two_independent_subscribers() -> None:
 
     await gen_a.aclose()
     await gen_b.aclose()
+
+
+@pytest.mark.anyio
+async def test_host_and_origin_guard_blocks_dns_rebinding_and_cross_origin_writes() -> None:
+    app = create_app(bind_host="127.0.0.1")
+    async with _client(app) as client:
+        ok = await client.get("/api/health", headers={"Host": "localhost:8000"})
+        assert ok.status_code == 200
+
+        bad_host = await client.get("/api/health", headers={"Host": "evil.attacker.com:8000"})
+        assert bad_host.status_code == 403
+        assert bad_host.json()["error"]["type"] == "ContractError"
+
+        bad_origin = await client.post(
+            "/api/setup",
+            json={},
+            headers={"Host": "127.0.0.1:8000", "Origin": "https://evil.attacker.com"},
+        )
+        assert bad_origin.status_code == 403
+
+        ok_origin = await client.post(
+            "/api/setup",
+            json={},
+            headers={"Host": "127.0.0.1:8000", "Origin": "http://localhost:5173"},
+        )
+        assert ok_origin.status_code == 200
+
+
+@pytest.mark.anyio
+async def test_error_response_redacts_secrets(
+    no_spa: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PYDANTIC_AI_GATEWAY_API_KEY", "sk-leak-guard-999999")
+    app = create_app()
+
+    @app.get("/leak")
+    async def leak() -> None:
+        raise ConfigError("failed using sk-leak-guard-999999")
+
+    async with _client(app) as client:
+        resp = await client.get("/leak")
+    assert resp.status_code == 422
+    assert "sk-leak-guard-999999" not in resp.text
+    assert "[REDACTED]" in resp.json()["error"]["message"]

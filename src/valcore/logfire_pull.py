@@ -16,7 +16,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from valcore import config
+from valcore import config, secrets
 from valcore.errors import ConfigError, ContractError
 from valcore.models import LabelSource
 
@@ -147,11 +147,11 @@ def trees_to_rows(
     return out_columns, prepared, row_annotations
 
 
-def _resolve_api_key(api_key: str | None) -> str:
+def _resolve_api_key(api_key: str | None, *, project: str | None = None) -> str:
     """Resolve the Logfire API key, naming the CLI command and ``project:read`` on miss."""
     if api_key is not None:
         return api_key
-    stored = config.resolve_logfire_read_key(config.load_config())
+    stored = config.resolve_logfire_read_key(config.load_config(), project=project)
     if stored is not None:
         return stored
     raise ConfigError(
@@ -201,6 +201,7 @@ async def query_records(
     sql: str,
     *,
     api_key: str | None = None,
+    project: str | None = None,
     min_timestamp: datetime | None = None,
     max_timestamp: datetime | None = None,
 ) -> tuple[list[str], list[dict]]:
@@ -208,7 +209,7 @@ async def query_records(
 
     Does not pass the client's ``limit`` argument: that would override a SQL ``LIMIT``.
     """
-    resolved_key = _resolve_api_key(api_key)
+    resolved_key = _resolve_api_key(api_key, project=project)
     lower, upper = resolve_time_window(min_timestamp, max_timestamp)
 
     try:
@@ -228,7 +229,17 @@ async def query_records(
     except ContractError:
         raise
     except Exception as exc:
-        raise ContractError(str(exc)) from exc
+        status = getattr(exc, "status_code", None)
+        if status is None:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+        message = str(exc).lower()
+        if status in (401, 403) or any(
+            token in message for token in ("401", "403", "unauthorized", "forbidden")
+        ):
+            raise ContractError(
+                "Logfire query was unauthorized; check that your read key carries project:read."
+            ) from exc
+        raise ContractError(secrets.redact_secrets(str(exc), [resolved_key])) from exc
 
     columns = [
         column["name"] if isinstance(column, dict) else str(column) for column in result["columns"]
@@ -248,12 +259,14 @@ async def pull_records(
     max_timestamp: datetime | None = None,
     label_column: str | None = None,
     api_key: str | None = None,
+    project: str | None = None,
 ) -> PullResult:
     """Query, nest, sample, and map into prepared dataset rows."""
     lower, upper = resolve_time_window(min_timestamp, max_timestamp)
     columns, rows = await query_records(
         sql,
         api_key=api_key,
+        project=project,
         min_timestamp=lower,
         max_timestamp=upper,
     )

@@ -187,6 +187,18 @@ def test_configured_key_rotation_is_rejected_before_sdk_request(harness):
     assert harness.configure_calls == []
 
 
+def test_key_fingerprint_is_scoped_by_project(harness) -> None:
+    from valcore.config import create_project, set_logfire_write_key
+
+    create_project("Project B")
+    set_logfire_write_key(KEY, project="project-b")
+    fp_default = PromptVariableAdapter(project="default").key_fingerprint()
+    fp_b = PromptVariableAdapter(project="project-b").key_fingerprint()
+    assert fp_default is not None
+    assert fp_b is not None
+    assert fp_default != fp_b
+
+
 # --------------------------------------------------------------------------- read
 
 

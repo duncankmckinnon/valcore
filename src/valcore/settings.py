@@ -16,9 +16,9 @@ from pydantic_settings import (
     SettingsConfigDict,
 )
 
-from valcore.config import load_config
+from valcore.config import DEFAULT_PROJECT, effective_project_slug, load_config
 from valcore.errors import ConfigError
-from valcore.paths import default_db_path
+from valcore.paths import default_db_path, project_db_path
 
 GATEWAY_ROUTES: tuple[str, ...] = (
     "gateway/anthropic",
@@ -77,6 +77,10 @@ class _TomlConfigSource(PydanticBaseSettingsSource):
         mapped: dict[str, Any] = {}
         if cfg.db_path is not None:
             mapped["db_path"] = cfg.db_path
+        else:
+            slug = effective_project_slug(cfg)
+            if slug != DEFAULT_PROJECT:
+                mapped["db_path"] = project_db_path(slug)
         if cfg.local_cli_default is not None:
             if cfg.local_cli_default not in LOCAL_CLI_NAMES:
                 raise ConfigError(

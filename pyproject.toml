@@ -41,6 +41,9 @@ dependencies = [
 [project.scripts]
 valcore = "valcore.cli:main"
 
+[project.optional-dependencies]
+keyring = ["keyring>=25"]
+
 [dependency-groups]
 dev = [
     "pytest",

@@ -1,9 +1,11 @@
-"""FastAPI application factory: CORS, exception handlers, health/config, routers, static SPA."""
+"""FastAPI application factory: CORS, security guards, exception handlers, routers, static SPA."""
 
 import importlib
+import os
 from importlib.resources import files as _package_files
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -11,10 +13,11 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException
 from starlette.responses import Response
-from starlette.types import Scope
+from starlette.types import ASGIApp, Receive, Scope, Send
 
+from valcore import secrets
 from valcore.api.dtos import ErrorBody, ErrorResponse
-from valcore.config import load_config
+from valcore.config import apply_gateway_key, load_config
 from valcore.errors import (
     ConfigError,
     ContractError,
@@ -30,6 +33,12 @@ from valcore.settings import get_settings, model_catalog
 from valcore.tools import tool_names
 from valcore.tracing import configure_tracing, instrument_app
 
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
+_DEFAULT_ALLOWED_HOSTS: frozenset[str] = frozenset(
+    {"localhost", "127.0.0.1", "::1", "[::1]", "test", "testserver"}
+)
+_MUTATING_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
 _STATUS_BY_ERROR: tuple[tuple[type[ValcoreError], int], ...] = (
     (NotFoundError, 404),
     (ContractError, 422),
@@ -40,6 +49,79 @@ _STATUS_BY_ERROR: tuple[tuple[type[ValcoreError], int], ...] = (
     (SyncConflictError, 409),
     (ValcoreError, 400),
 )
+
+
+def _extract_hostname(host_header: str) -> str:
+    """Extract lowercase hostname without port from an HTTP Host header."""
+    raw = host_header.strip().lower()
+    if raw.startswith("["):
+        end = raw.find("]")
+        return raw[1:end] if end != -1 else raw
+    if raw.count(":") == 1:
+        return raw.split(":", 1)[0]
+    return raw
+
+
+def _is_allowed_origin(origin: str, extra_origins: set[str]) -> bool:
+    """Return True if ``Origin`` is a loopback origin or explicitly allowlisted."""
+    if origin in extra_origins:
+        return True
+    try:
+        parsed = urlsplit(origin)
+    except ValueError:
+        return False
+    hostname = (parsed.hostname or "").lower()
+    return (
+        parsed.scheme in ("http", "https")
+        and hostname in ("localhost", "127.0.0.1", "::1")
+        and parsed.username is None
+        and parsed.password is None
+    )
+
+
+class _HostAndOriginGuardMiddleware:
+    """Pure-ASGI middleware defending against DNS rebinding and cross-origin mutations."""
+
+    def __init__(self, app: ASGIApp, *, bind_host: str = "127.0.0.1") -> None:
+        self.app = app
+        self.bind_host = bind_host.lower()
+        self.enforce_host = self.bind_host in _LOOPBACK_HOSTS
+        allowed_hosts = set(_DEFAULT_ALLOWED_HOSTS)
+        if self.bind_host and self.bind_host not in ("0.0.0.0", "::", "*"):
+            allowed_hosts.add(self.bind_host.strip("[]"))
+        for extra in os.environ.get("VALCORE_ALLOWED_HOSTS", "").split(","):
+            cleaned = extra.strip().lower()
+            if cleaned:
+                allowed_hosts.add(cleaned)
+        self.allowed_hosts = allowed_hosts
+        self.allowed_origins = {
+            o.strip() for o in os.environ.get("VALCORE_ALLOWED_ORIGINS", "").split(",") if o.strip()
+        }
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = {
+            k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", ())
+        }
+        if self.enforce_host and "host" in headers:
+            hostname = _extract_hostname(headers["host"])
+            if hostname not in self.allowed_hosts:
+                response = _error_response(403, ContractError("Disallowed Host header."))
+                await response(scope, receive, send)
+                return
+
+        method = str(scope.get("method", "GET")).upper()
+        if method in _MUTATING_METHODS and "origin" in headers:
+            origin = headers["origin"].strip()
+            if not _is_allowed_origin(origin, self.allowed_origins):
+                response = _error_response(403, ContractError("Disallowed Origin header."))
+                await response(scope, receive, send)
+                return
+
+        await self.app(scope, receive, send)
 
 
 def _resolve_dist_dir() -> Path | None:
@@ -60,38 +142,14 @@ def _resolve_dist_dir() -> Path | None:
 
 
 class _Spa(StaticFiles):
-    """Serve the built SPA with history routing and a revalidated shell.
-
-    Two behaviours ``StaticFiles`` does not provide on its own:
-
-    **History-routing fallback.** ``html=True`` only serves ``index.html`` for *directory*
-    requests and looks for a ``404.html`` on a miss, so a client-side route such as
-    ``/evaluators`` 404s on a deep link, a refresh, or any full navigation. Clicking
-    through from ``/`` hides this because react-router never reaches the server. Unknown
-    non-API paths therefore fall back to the shell and let the client router resolve them.
-
-    **Cache correctness.** Without ``Cache-Control`` a browser applies heuristic freshness
-    and serves a cached ``index.html`` without revalidating; that shell references the
-    previous build's hashed assets, which are cached too, so a rebuilt UI never appears.
-    The shell is marked ``no-cache`` so it always revalidates -- cheap, since the ``ETag``
-    turns that into a 304 -- while content-hashed assets are cached immutably, which is
-    what makes the hashes worth having.
-    """
+    """Serve the built SPA with history routing and a revalidated shell."""
 
     async def get_response(self, path: str, scope: Scope) -> Response:
-        """Return the asset at ``path``, or the shell for an unresolved client route.
-
-        A miss surfaces as a raised ``HTTPException(404)`` rather than a 404 response --
-        ``StaticFiles`` only returns one when a ``404.html`` exists -- so the fallback has
-        to catch, not inspect a status code.
-        """
+        """Return the asset at ``path``, or the shell for an unresolved client route."""
         try:
             response = await super().get_response(path, scope)
             served_shell = False
         except HTTPException as exc:
-            # A miss under /api is a genuine 404: answering it with the SPA shell would
-            # hand an API client an HTML body instead of an error it can read. Anything
-            # else is treated as a client-side route and resolved by the browser router.
             if exc.status_code != 404 or path == "api" or path.startswith("api/"):
                 raise
             response = await super().get_response("index.html", scope)
@@ -109,7 +167,7 @@ def _error_response(status_code: int, exc: Exception) -> JSONResponse:
     body = ErrorResponse(
         error=ErrorBody(
             type=type(exc).__name__,
-            message=str(exc),
+            message=secrets.redact_secrets(str(exc)),
             detail=getattr(exc, "detail", None) or None,
         )
     )
@@ -137,6 +195,7 @@ def _include_routers(app: FastAPI) -> None:
         "runs",
         "overview",
         "setup",
+        "projects",
         "annotations",
         "agents",
     ):
@@ -147,7 +206,7 @@ def _include_routers(app: FastAPI) -> None:
         app.include_router(module.router)
 
 
-def create_app() -> FastAPI:
+def create_app(*, bind_host: str = "127.0.0.1") -> FastAPI:
     """Build and return the valcore FastAPI application."""
     app = FastAPI(title="valcore")
 
@@ -158,10 +217,13 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    app.add_middleware(_HostAndOriginGuardMiddleware, bind_host=bind_host)
 
     _register_exception_handlers(app)
 
-    configure_tracing(load_config())
+    cfg = load_config()
+    apply_gateway_key(cfg)
+    configure_tracing(cfg)
     instrument_app(app)
 
     @app.get("/api/health")
@@ -171,13 +233,7 @@ def create_app() -> FastAPI:
 
     @app.get("/api/config")
     async def config() -> dict[str, Any]:
-        """Return the pickers the SPA needs: models, tools, and capabilities.
-
-        ``models`` is a suggestion list for type-ahead, not a closed set -- the SPA
-        accepts any well-formed ``gateway/<route>:<name>`` string. ``default_model``
-        is sent separately because the catalog is sorted alphabetically, so its first
-        entry is arbitrary and not a sensible default.
-        """
+        """Return the pickers the SPA needs: models, tools, and capabilities."""
         return {
             "models": list(model_catalog()),
             "default_model": get_settings().default_model,

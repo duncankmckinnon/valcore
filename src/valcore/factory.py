@@ -15,7 +15,7 @@ from pydantic_ai import Agent as PydanticAgent
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.usage import RunUsage
 
-from valcore import agent_spec
+from valcore import agent_spec, secrets
 from valcore.agent_spec import AgentSpec
 from valcore.capabilities import CAPABILITY_REGISTRY, spec_capability_types
 from valcore.errors import ConfigError, ContractError
@@ -234,7 +234,7 @@ async def execute_agent_version(
             response_columns=response_columns,
             latency_ms=int((time.perf_counter() - start) * 1000),
             usage=None,
-            error=str(exc),
+            error=secrets.redact_secrets(str(exc)),
         )
 
 

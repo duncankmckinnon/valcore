@@ -48,7 +48,7 @@ class _NoOpSpan:
         """Discard the attribute; there is no span to attach it to."""
 
 
-def configure_tracing(cfg: FileConfig) -> None:
+def configure_tracing(cfg: FileConfig, *, project: str | None = None) -> None:
     """Apply the configured Logfire token to the environment and configure Logfire.
 
     Idempotent -- safe to call from both the CLI group callback and the FastAPI
@@ -71,9 +71,9 @@ def configure_tracing(cfg: FileConfig) -> None:
     if _configured:
         return
 
-    apply_logfire_token(cfg)
+    apply_logfire_token(cfg, project=project)
 
-    if logfire_token_present(cfg) and importlib.util.find_spec("logfire") is None:
+    if logfire_token_present(cfg, project=project) and importlib.util.find_spec("logfire") is None:
         warnings.warn(
             "A Logfire token is configured but the 'logfire' extra is not installed; "
             "traces will not be sent. Install it with: uv tool install 'valcore[logfire]'",
@@ -102,7 +102,7 @@ def configure_tracing(cfg: FileConfig) -> None:
     _configured = True
 
 
-def reconfigure_logfire_token(cfg: FileConfig) -> None:
+def reconfigure_logfire_token(cfg: FileConfig, *, project: str | None = None) -> None:
     """Re-apply a changed Logfire token to the already-configured global instance.
 
     Lets a settings-UI save (``POST /api/setup``) take effect immediately, without
@@ -117,7 +117,7 @@ def reconfigure_logfire_token(cfg: FileConfig) -> None:
     """
     if not _configured:
         return
-    sync_logfire_token_env(cfg)
+    sync_logfire_token_env(cfg, project=project)
     logfire.configure(
         send_to_logfire="if-token-present",
         service_name="valcore",

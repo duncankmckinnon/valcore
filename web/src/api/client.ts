@@ -54,6 +54,11 @@ import type {
   LogfirePushResult,
   LabelSchema,
   Overview,
+  ProjectCreate,
+  ProjectDeleteResult,
+  ProjectsList,
+  ProjectSummary,
+  ProjectUpdate,
   RefinedConfig,
   RowDataUpdate,
   RowsGenerate,
@@ -507,12 +512,39 @@ export const overview = {
   get: () => api<Overview>("/api/overview"),
 };
 
+export const projects = {
+  list: () => api<ProjectsList>("/api/projects"),
+  get: (slug: string) => api<ProjectSummary>(`/api/projects/${encodeURIComponent(slug)}`),
+  create: (data: ProjectCreate) =>
+    api<ProjectSummary>("/api/projects", { method: "POST", ...jsonBody(data) }),
+  update: (slug: string, data: ProjectUpdate) =>
+    api<ProjectSummary>(`/api/projects/${encodeURIComponent(slug)}`, {
+      method: "PATCH",
+      ...jsonBody(data),
+    }),
+  activate: (slug: string) =>
+    api<ProjectSummary>(`/api/projects/${encodeURIComponent(slug)}/activate`, {
+      method: "POST",
+    }),
+  remove: (slug: string) =>
+    api<ProjectDeleteResult>(`/api/projects/${encodeURIComponent(slug)}`, {
+      method: "DELETE",
+    }),
+};
+
 export const setup = {
-  get: () => api<SetupStatus>("/api/setup"),
+  get: (project?: string) =>
+    api<SetupStatus>(
+      project ? `/api/setup?project=${encodeURIComponent(project)}` : "/api/setup",
+    ),
   save: (body: SetupKeysIn) =>
     api<SetupStatus>("/api/setup", { method: "POST", ...jsonBody(body) }),
-  frontendTelemetry: () =>
-    api<FrontendTelemetryConfig>("/api/setup/frontend-telemetry"),
+  frontendTelemetry: (project?: string) =>
+    api<FrontendTelemetryConfig>(
+      project
+        ? `/api/setup/frontend-telemetry?project=${encodeURIComponent(project)}`
+        : "/api/setup/frontend-telemetry",
+    ),
 };
 
 export const runs = {

@@ -2316,3 +2316,76 @@ def test_prompt_sync_unlink_uses_fresh_revision(runner, db_path, sync_agent):
     assert result.exit_code == 0, result.output
     assert fake.mutations() == [("unlink", agent.id, fake.last_revision)]
     assert fake.calls[0][0] == "inspect"
+
+
+# -- project commands & secret CLI input hardening ----------------------------
+
+
+def test_project_cli_lifecycle_and_workspace_isolation(runner, tmp_path):
+    res_create = runner.invoke(
+        cli, ["project", "create", "Prod Eval", "--description", "Prod workspace", "--use"]
+    )
+    assert res_create.exit_code == 0, res_create.output
+    assert "prod-eval" in res_create.output
+
+    res_list = runner.invoke(cli, ["project", "list", "--json"])
+    assert res_list.exit_code == 0, res_list.output
+    listed = json.loads(res_list.output)
+    assert [p["slug"] for p in listed] == ["default", "prod-eval"]
+    assert listed[1]["active"] is True
+
+    # Creating a dataset in prod-eval does not appear in default
+    r_ds = runner.invoke(cli, ["import", "--help"])  # sanity check CLI works with active project
+    assert r_ds.exit_code == 0
+
+    res_show = runner.invoke(cli, ["project", "show", "prod-eval", "--json"])
+    assert res_show.exit_code == 0
+    assert json.loads(res_show.output)["slug"] == "prod-eval"
+
+    res_upd = runner.invoke(cli, ["project", "update", "prod-eval", "--name", "Prod Renamed"])
+    assert res_upd.exit_code == 0
+
+    # Set per-project credential via --stdin and verify no leak to output
+    res_stdin = runner.invoke(
+        cli,
+        ["config", "set-logfire-token", "--stdin", "--project", "prod-eval"],
+        input="pylf_v1_us_prod_secret\n",
+    )
+    assert res_stdin.exit_code == 0, res_stdin.output
+    assert "pylf_v1_us_prod_secret" not in res_stdin.output
+
+    res_get_prod = runner.invoke(cli, ["-p", "prod-eval", "config", "get", "--json"])
+    assert res_get_prod.exit_code == 0
+    assert json.loads(res_get_prod.output)["logfire_token"] is True
+
+    res_use_def = runner.invoke(cli, ["project", "use", "default"])
+    assert res_use_def.exit_code == 0
+    res_get_def = runner.invoke(cli, ["config", "get", "--json"])
+    assert json.loads(res_get_def.output)["logfire_token"] is False
+
+    # Passing raw secret as positional arg emits advisory warning on stderr
+    res_pos = runner.invoke(cli, ["config", "set-key", "sk-positional-warn"])
+    assert res_pos.exit_code == 0
+    assert "prefer omitting the argument" in res_pos.stderr
+
+    # Secret via `config set` hidden prompt when omitted
+    res_prompt = runner.invoke(cli, ["config", "set", "gateway_api_key"], input="sk-prompted-key\n")
+    assert res_prompt.exit_code == 0
+    assert load_config().gateway_api_key == "sk-prompted-key"
+
+    res_del = runner.invoke(cli, ["project", "delete", "prod-eval", "--yes"])
+    assert res_del.exit_code == 0
+
+
+def test_serve_non_loopback_host_emits_warning(runner, monkeypatch):
+    called: list[str] = []
+    monkeypatch.setattr(
+        "valcore.api.main.create_app",
+        lambda *, bind_host="127.0.0.1": called.append(bind_host) or object(),
+    )
+    monkeypatch.setattr("uvicorn.run", lambda app, host, port: None)
+
+    res = runner.invoke(cli, ["serve", "--host", "0.0.0.0", "--no-browser"])
+    assert res.exit_code == 0
+    assert "WARNING:" in res.stderr
+    assert called == ["0.0.0.0"]

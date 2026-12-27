@@ -325,3 +325,18 @@ async def test_pull_records_nests_and_samples_stubbed_query(
     assert "limit" not in query_recorder.calls[0]
     kids = json.loads(result.prepared[0]["data"]["children"])
     assert kids[0]["span_id"] == "c1"
+
+
+@pytest.mark.anyio
+async def test_query_records_uses_project_key_and_redacts_secret_on_error(
+    query_recorder: _QueryRecorder,
+) -> None:
+    from valcore.config import create_project, set_logfire_read_key
+
+    create_project("Gamma")
+    set_logfire_read_key("lf-gamma-secret-999", project="gamma")
+    query_recorder.error = RuntimeError("bad token lf-gamma-secret-999")
+    with pytest.raises(ContractError) as excinfo:
+        await query_records("SELECT 1", project="gamma")
+    assert "lf-gamma-secret-999" not in str(excinfo.value)
+    assert "[REDACTED]" in str(excinfo.value)

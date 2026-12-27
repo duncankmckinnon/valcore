@@ -8,6 +8,7 @@ import {
   evaluators,
   labelSets,
   overview,
+  projects,
   runs,
   setup,
 } from "./client";
@@ -791,6 +792,39 @@ describe("setup client helper", () => {
 
     expect(fetchMock.mock.calls[0][0]).toBe("/api/setup/frontend-telemetry");
     expect(result).toEqual(frontend);
+  });
+
+  it("setup.get accepts an optional project query param", async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(jsonResponse(body));
+
+    await setup.get("prod app");
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/setup?project=prod%20app");
+  });
+
+  it("projects client calls /api/projects endpoints", async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(jsonResponse({ active_project: "default", projects: [] }));
+
+    await projects.list();
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/projects");
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ slug: "prod" }));
+    await projects.create({ name: "Prod", activate: true });
+    expect(fetchMock.mock.calls[1][0]).toBe("/api/projects");
+    expect(fetchMock.mock.calls[1][1]?.method).toBe("POST");
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ slug: "prod", active: true }));
+    await projects.activate("prod");
+    expect(fetchMock.mock.calls[2][0]).toBe("/api/projects/prod/activate");
+    expect(fetchMock.mock.calls[2][1]?.method).toBe("POST");
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ status: "deleted", active_project: "default" }));
+    await projects.remove("prod");
+    expect(fetchMock.mock.calls[3][0]).toBe("/api/projects/prod");
+    expect(fetchMock.mock.calls[3][1]?.method).toBe("DELETE");
   });
 
   it("setup.get surfaces a non-OK response as a rejection", async () => {

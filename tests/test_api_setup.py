@@ -722,3 +722,110 @@ async def test_ungated_endpoints_still_work_with_no_gateway_key(
 
     exported_dataset = await client.get(f"/api/datasets/{ds_id}/export.json")
     assert exported_dataset.status_code == 200, exported_dataset.text
+
+
+# -- Security & per-project setup behaviors ------------------------------------
+
+
+@pytest.mark.anyio
+async def test_post_setup_syncs_gateway_key_env_and_project_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from valcore.config import create_project
+
+    create_project("App Two", activate=True)
+    app = create_app()
+
+    # Set global gateway key via setup -> synced into os.environ
+    resp = await _post_setup(app, {"gateway_api_key": "sk-global-live"})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["project"] == "app-two"
+    assert resp.json()["project_gateway_override"] is False
+    import os
+
+    assert os.environ["PYDANTIC_AI_GATEWAY_API_KEY"] == "sk-global-live"
+
+    # Override per-project gateway key -> overrides os.environ
+    resp2 = await _post_setup(
+        app, {"project": "app-two", "project_gateway_api_key": "sk-app-two-override"}
+    )
+    assert resp2.status_code == 200, resp2.text
+    assert resp2.json()["project_gateway_override"] is True
+    assert os.environ["PYDANTIC_AI_GATEWAY_API_KEY"] == "sk-app-two-override"
+
+    # Clear override -> falls back to global key in os.environ
+    resp3 = await _post_setup(app, {"project": "app-two", "clear": ["project_gateway_api_key"]})
+    assert resp3.status_code == 200, resp3.text
+    assert resp3.json()["project_gateway_override"] is False
+    assert os.environ["PYDANTIC_AI_GATEWAY_API_KEY"] == "sk-global-live"
+
+    # Clear global key -> removed from os.environ
+    resp4 = await _post_setup(app, {"clear": ["gateway_api_key"]})
+    assert resp4.status_code == 200, resp4.text
+    assert "PYDANTIC_AI_GATEWAY_API_KEY" not in os.environ
+
+
+@pytest.mark.anyio
+async def test_post_setup_env_ref_and_url_and_token_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MY_CORP_GW", "sk-corp-secret-999")
+    app = create_app()
+
+    resp = await _post_setup(app, {"gateway_api_key": "env:MY_CORP_GW"})
+    assert resp.status_code == 200, resp.text
+    gw = _by_name(resp.json())["gateway_api_key"]
+    assert gw["set"] is True
+    assert gw["env_ref"] == "env:MY_CORP_GW"
+    assert "sk-corp-secret-999" not in resp.text
+
+    # Reject unsafe explore URL
+    bad_url = await _post_setup(app, {"logfire_explore_url": "javascript:alert(1)"})
+    assert bad_url.status_code == 422
+
+    # Reject private token pasted into frontend_token
+    bad_fe = await _post_setup(app, {"logfire_frontend_token": "sk-not-a-frontend-token"})
+    assert bad_fe.status_code == 422
+
+    # Reject matching configured write key
+    bad_match = await _post_setup(
+        app,
+        {
+            "logfire_write_key": "pylf_custom_write_123",
+            "logfire_frontend_token": "pylf_custom_write_123",
+        },
+    )
+    assert bad_match.status_code == 422
+
+
+@pytest.mark.anyio
+async def test_post_setup_switches_secret_backend_with_keyring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from valcore import secrets
+    from valcore.paths import credentials_path
+
+    kr_store: dict[tuple[str, str], str] = {}
+
+    class FakeKeyring:
+        def get_password(self, service: str, account: str) -> str | None:
+            return kr_store.get((service, account))
+
+        def set_password(self, service: str, account: str, value: str) -> None:
+            kr_store[(service, account)] = value
+
+        def delete_password(self, service: str, account: str) -> None:
+            kr_store.pop((service, account), None)
+
+    monkeypatch.setattr(secrets, "_get_keyring", lambda: FakeKeyring())
+    app = create_app()
+
+    resp = await _post_setup(
+        app,
+        {"gateway_api_key": "sk-kr-setup", "secret_backend": "keyring"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["secret_backend"] == "keyring"
+    assert resp.json()["keyring_available"] is True
+    assert not credentials_path().exists()
+    assert kr_store

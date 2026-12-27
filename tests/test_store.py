@@ -3117,3 +3117,18 @@ def test_link_preserves_unrelated_integrity_error(store: Store) -> None:
     assert store.get_agent_prompt_sync_link(agent.id) is None
     assert [version.id for version in store.list_agent_versions(agent.id)] == [original.id]
     assert store.get_agent(agent.id).active_version_id == original.id
+
+
+def test_init_db_restricts_database_file_permissions(tmp_path: Path) -> None:
+    """SQLite database and WAL/SHM siblings are restricted to 0600 on POSIX."""
+    import os
+    import stat
+
+    db_file = tmp_path / "private.db"
+    engine = create_engine(db_file)
+    try:
+        init_db(engine)
+        if os.name != "nt":
+            assert stat.S_IMODE(db_file.stat().st_mode) == 0o600
+    finally:
+        engine.dispose()

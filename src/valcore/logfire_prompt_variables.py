@@ -137,22 +137,33 @@ def _check_serving_references(variable: VariableConfig) -> None:
 class PromptVariableAdapter:
     """An injectable boundary for an agent's two ordinary Logfire variables."""
 
-    @staticmethod
-    def key_fingerprint() -> str | None:
-        """Fingerprint the configured project key without exposing it to callers."""
-        key = config.resolve_logfire_write_key(config.load_config())
-        return hashlib.sha256(key.encode()).hexdigest() if key else None
+    def __init__(self, *, project: str | None = None) -> None:
+        self._project = project
 
-    @staticmethod
-    def _key(expected_fingerprint: str | None) -> str:
+    def _resolve_key(self) -> tuple[str, str | None]:
+        cfg = config.load_config()
+        slug = config.effective_project_slug(cfg, self._project)
+        key = (
+            config.resolve_logfire_write_key(cfg, project=slug)
+            if self._project is not None
+            else config.resolve_logfire_write_key(cfg)
+        )
+        return slug, key
+
+    def key_fingerprint(self) -> str | None:
+        """Fingerprint the configured project key without exposing it to callers."""
+        slug, key = self._resolve_key()
+        if not key:
+            return None
+        return hashlib.sha256(f"valcore-prompt-sync-v1:{slug}:{key}".encode()).hexdigest()
+
+    def _key(self, expected_fingerprint: str | None) -> str:
         """Resolve once and verify the key used by this exact SDK request."""
-        key = config.resolve_logfire_write_key(config.load_config())
+        slug, key = self._resolve_key()
         if not key:
             raise ConfigError(f"Logfire variable sync requires an API key with {_REQUIRED_SCOPES}.")
-        if (
-            expected_fingerprint is not None
-            and hashlib.sha256(key.encode()).hexdigest() != expected_fingerprint
-        ):
+        actual_fp = hashlib.sha256(f"valcore-prompt-sync-v1:{slug}:{key}".encode()).hexdigest()
+        if expected_fingerprint is not None and actual_fp != expected_fingerprint:
             raise SyncConflictError("The configured Logfire key changed; inspect sync again.")
         return key
 

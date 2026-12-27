@@ -9,16 +9,26 @@ from sqlalchemy.engine import Engine
 def _isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Point VALCORE_HOME at a tmp dir so no test touches a real home directory.
 
-    Also clears the cached settings so each test resolves against its own home.
+    Also clears the cached settings, env tracking, and store cache between tests.
     """
-    from valcore import settings
+    from valcore import config, settings
 
     monkeypatch.setenv("VALCORE_HOME", str(tmp_path / "valcore-home"))
     monkeypatch.delenv("LOGFIRE_TOKEN", raising=False)
     monkeypatch.delenv("PYDANTIC_AI_GATEWAY_API_KEY", raising=False)
+    monkeypatch.delenv("VALCORE_PROJECT", raising=False)
+    config.reset_env_tracking()
     settings.get_settings.cache_clear()
     yield
+    config.reset_env_tracking()
     settings.get_settings.cache_clear()
+    try:
+        from valcore.api import deps
+
+        if hasattr(deps, "clear_store_cache"):
+            deps.clear_store_cache()
+    except ImportError:
+        pass
 
 
 @pytest.fixture

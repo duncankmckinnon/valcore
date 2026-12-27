@@ -12,7 +12,7 @@ from sqlalchemy.engine import Engine
 from sqlmodel import Session, SQLModel, func, select
 from sqlmodel import create_engine as _sqlmodel_create_engine
 
-from valcore import settings
+from valcore import paths, settings
 from valcore.errors import (
     ContractError,
     FrozenVersionError,
@@ -83,6 +83,13 @@ def init_db(engine: Engine) -> None:
     """
     SQLModel.metadata.create_all(engine)
     _ensure_agent_version_output_fields(engine)
+    db_file = engine.url.database
+    if db_file and db_file != ":memory:":
+        db_path = Path(db_file)
+        paths.restrict_file_permissions(db_path)
+        for suffix in ("-wal", "-shm"):
+            sibling = Path(f"{db_path}{suffix}")
+            paths.restrict_file_permissions(sibling)
 
 
 def _ensure_agent_version_output_fields(engine: Engine) -> None:
