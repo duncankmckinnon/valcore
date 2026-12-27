@@ -15,6 +15,9 @@ import type {
   RunKind,
 } from "../api/types";
 import { Button, ErrorBanner, Select, Spinner } from "./ui";
+import InvocationBindings from "./InvocationBindings";
+import type { InvocationMapping } from "../api/types";
+import AgentRunLauncher from "./AgentRunLauncher";
 import { GATEWAY_BLOCKER, useSetup } from "./useSetup";
 
 type EvaluatorWithVersions = Evaluator & { versions: EvaluatorVersion[] };
@@ -34,10 +37,30 @@ type DataContract = {
 };
 
 export default function RunLauncher({ onStarted }: Props) {
+  const [mode, setMode] = useState("evaluator");
+  return (
+    <>
+      <label className="field">
+        <span className="field-label">Run type</span>
+        <Select aria-label="Run type" value={mode} onChange={(e) => setMode(e.target.value)}
+          options={[
+            { value: "evaluator", label: "Evaluator" },
+            { value: "agent", label: "Agent" },
+            { value: "pipeline", label: "Agent then evaluators" },
+          ]} />
+      </label>
+      {mode === "evaluator" ? <EvaluatorRunLauncher onStarted={onStarted} /> :
+        <AgentRunLauncher key={mode} withEvaluators={mode === "pipeline"} onStarted={onStarted} />}
+    </>
+  );
+}
+
+function EvaluatorRunLauncher({ onStarted }: Props) {
   const [evaluatorList, setEvaluatorList] = useState<Evaluator[]>([]);
   const [datasetList, setDatasetList] = useState<DatasetSummary[]>([]);
   const [derivationList, setDerivationList] = useState<Derivation[]>([]);
   const [versions, setVersions] = useState<EvaluatorVersion[]>([]);
+  const [mapping, setMapping] = useState<InvocationMapping>({});
   const [coverage, setCoverage] = useState<RunCoverage | null>(null);
 
   const [evaluatorId, setEvaluatorId] = useState("");
@@ -92,7 +115,11 @@ export default function RunLauncher({ onStarted }: Props) {
   const datasetId = selectedContract?.datasetId ?? "";
   const selectedVersion = versions.find((version) => version.id === versionId);
 
+  useEffect(() => setMapping({}), [contractId, versionId]);
+  const invocation = selectedVersion?.input_contract === "invocation";
+  const metadataColumns = datasetList.find(dataset => dataset.id === datasetId)?.columns ?? [];
   function missingRequiredColumns(contract: DataContract): string[] {
+    if (invocation) return [];
     return (
       selectedVersion?.required_columns.filter(
         (column) => !contract.columns.includes(column),
@@ -155,6 +182,11 @@ export default function RunLauncher({ onStarted }: Props) {
   const contractSelectable =
     selectedContract !== undefined &&
     isCompatible(selectedContract) &&
+    (!invocation || (
+      (selectedContract.derivationId || (mapping.output && (selectedVersion?.input_mode === "output" || mapping.input))) &&
+      selectedVersion!.required_columns.every(name => metadataColumns.includes(mapping.metadata?.[name] ?? name)) &&
+      Object.values(mapping.metadata ?? {}).every(column => metadataColumns.includes(column))
+    )) &&
     !(kind === "validation" && selectedContract.derivationId !== undefined);
   const canStart = useMemo(
     () =>
@@ -177,6 +209,7 @@ export default function RunLauncher({ onStarted }: Props) {
         ...(selectedContract?.derivationId
           ? { derivation_id: selectedContract.derivationId }
           : {}),
+        ...(invocation ? { invocation_mapping: mapping } : {}),
         concurrency,
         experiment,
       });
@@ -255,6 +288,7 @@ export default function RunLauncher({ onStarted }: Props) {
         </select>
       </label>
 
+      {invocation && selectedContract && <InvocationBindings columns={selectedContract.columns} metadataColumns={metadataColumns} required={selectedVersion?.required_columns ?? []} mapping={mapping} onChange={setMapping} recorded={!!selectedContract.derivationId} outputOnly={selectedVersion?.input_mode === "output"} />}
       <label className="field">
         <span className="field-label">Run kind</span>
         <Select

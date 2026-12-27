@@ -41,6 +41,7 @@ from valcore.models import (
     LabelSet,
     LabelSource,
     Run,
+    RunDependency,
     RunDerivation,
     RunKind,
     RunResult,
@@ -83,6 +84,19 @@ def init_db(engine: Engine) -> None:
     """
     SQLModel.metadata.create_all(engine)
     _ensure_agent_version_output_fields(engine)
+    with engine.begin() as conn:
+        for table, additions in {
+            "evaluatorversion": {
+                "input_contract": "TEXT NOT NULL DEFAULT 'columns'",
+                "input_mode": "TEXT NOT NULL DEFAULT 'input_output'",
+            },
+            "agentresponse": {"invocation": "JSON"},
+            "run": {"invocation_mapping": "JSON NOT NULL DEFAULT '{}'"},
+        }.items():
+            existing = {row[1] for row in conn.exec_driver_sql(f"PRAGMA table_info({table})")}
+            for column, definition in additions.items():
+                if column not in existing:
+                    conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
     db_file = engine.url.database
     if db_file and db_file != ":memory:":
         db_path = Path(db_file)
@@ -840,6 +854,7 @@ class Store:
                         derivation_id=derivation.id,
                         dataset_row_id=response["row_id"],
                         data=response["data"],
+                        invocation=response.get("invocation"),
                         latency_ms=response.get("latency_ms"),
                         usage=response.get("usage"),
                         error=response.get("error"),
@@ -911,6 +926,7 @@ class Store:
                 derivation_id=derivation_id,
                 dataset_row_id=row.id,
                 data=response["data"],
+                invocation=response.get("invocation"),
                 latency_ms=response.get("latency_ms"),
                 usage=response.get("usage"),
                 error=response.get("error"),
@@ -1557,6 +1573,7 @@ class Store:
         version_id: str,
         dataset_id: str,
         concurrency: int,
+        invocation_mapping: dict | None = None,
     ) -> Run:
         """Create a run, freezing its version in the same transaction."""
         with session_scope(self.engine) as session:
@@ -1571,9 +1588,76 @@ class Store:
                 dataset_id=dataset_id,
                 status=RunStatus.PENDING,
                 concurrency=concurrency,
+                invocation_mapping=invocation_mapping or {},
             )
             session.add(run)
             return run
+
+    def create_agent_pipeline(
+        self,
+        agent_version_id: str,
+        dataset_id: str,
+        evaluator_version_ids: list[str],
+        concurrency: int,
+        invocation_mapping: dict | None = None,
+    ) -> Run:
+        """Atomically freeze every selected version and queue the whole workflow."""
+        with session_scope(self.engine) as session:
+            agent = _require(session, AgentVersion, agent_version_id)
+            _require(session, Dataset, dataset_id)
+            versions = [_require(session, EvaluatorVersion, id) for id in evaluator_version_ids]
+            parent = Run(
+                kind=RunKind.DERIVE,
+                version_id=agent.id,
+                dataset_id=dataset_id,
+                concurrency=concurrency,
+                status=RunStatus.PENDING,
+            )
+            derivation = DatasetDerivation(
+                dataset_id=dataset_id,
+                agent_version_id=agent.id,
+                response_columns=agent.response_columns,
+            )
+            agent.frozen = True
+            session.add(agent)
+            session.add(parent)
+            session.add(derivation)
+            session.add(DerivationStatus(derivation_id=derivation.id, state=DerivationState.STAGED))
+            session.add(
+                RunDerivation(
+                    run_id=parent.id, derivation_id=derivation.id, role=DerivationRole.FILLS
+                )
+            )
+            for version in versions:
+                version.frozen = True
+                session.add(version)
+                child = Run(
+                    kind=RunKind.EVAL,
+                    version_id=version.id,
+                    invocation_mapping=(invocation_mapping or {})
+                    if version.input_contract == "invocation"
+                    else {},
+                    dataset_id=dataset_id,
+                    concurrency=concurrency,
+                    status=RunStatus.PENDING,
+                )
+                session.add(child)
+                session.add(RunDependency(parent_run_id=parent.id, child_run_id=child.id))
+            return parent
+
+    def run_dependencies(self, run_id: str) -> tuple[str | None, list[str]]:
+        """Return the upstream agent and downstream evaluators, including queued runs."""
+        with session_scope(self.engine) as session:
+            links = session.exec(
+                select(RunDependency).where(
+                    or_(RunDependency.parent_run_id == run_id, RunDependency.child_run_id == run_id)
+                )
+            ).all()
+            parent = next(
+                (link.parent_run_id for link in links if link.child_run_id == run_id), None
+            )
+            children = [link.child_run_id for link in links if link.parent_run_id == run_id]
+            return parent, children
 
     def link_run_derivation(
         self, run_id: str, derivation_id: str, role: DerivationRole

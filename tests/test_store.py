@@ -3132,3 +3132,44 @@ def test_init_db_restricts_database_file_permissions(tmp_path: Path) -> None:
             assert stat.S_IMODE(db_file.stat().st_mode) == 0o600
     finally:
         engine.dispose()
+
+
+def test_agent_pipeline_creation_is_atomic_and_dependencies_persist(store: Store) -> None:
+    agent = store.create_agent("pipeline agent")
+    agent_version = store.create_agent_version(agent.id, **agent_version_fields())
+    evaluator = store.create_evaluator("pipeline evaluator")
+    version = store.create_version(evaluator.id, **version_fields())
+    dataset = store.create_dataset("pipeline data", "", ["input"])
+    with pytest.raises(NotFoundError):
+        store.create_agent_pipeline(agent_version.id, dataset.id, [version.id, "missing"], 2)
+    assert store.list_runs() == []
+    assert not store.get_agent_version(agent_version.id).frozen
+    assert not store.get_version(version.id).frozen
+
+    parent = store.create_agent_pipeline(agent_version.id, dataset.id, [version.id], 2)
+    reopened = Store(store.engine)
+    upstream, children = reopened.run_dependencies(parent.id)
+    assert upstream is None
+    assert len(children) == 1
+    assert reopened.run_dependencies(children[0]) == (parent.id, [])
+    assert reopened.get_run(children[0]).status is RunStatus.PENDING
+    assert reopened.get_agent_version(agent_version.id).frozen
+    assert reopened.get_version(version.id).frozen
+
+
+def test_invocation_contract_additive_upgrade_preserves_legacy_versions(tmp_path, make_engine):
+    engine = make_engine(tmp_path / "legacy-invocation.db")
+    init_db(engine)
+    store = Store(engine)
+    evaluator = store.create_evaluator("legacy")
+    version = store.create_version(evaluator.id, **version_fields())
+    with engine.begin() as conn:
+        conn.exec_driver_sql("ALTER TABLE evaluatorversion DROP COLUMN input_contract")
+        conn.exec_driver_sql("ALTER TABLE evaluatorversion DROP COLUMN input_mode")
+        conn.exec_driver_sql("ALTER TABLE agentresponse DROP COLUMN invocation")
+    init_db(engine)
+    init_db(engine)
+    restored = store.get_version(version.id)
+    assert restored.input_contract == "columns"
+    assert restored.input_mode == "input_output"
+    assert restored.prompt_template == version.prompt_template
